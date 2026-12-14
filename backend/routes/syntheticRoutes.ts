@@ -9,6 +9,20 @@
 
 import { Router } from 'express';
 import SyntheticMonitor from '../services/syntheticMonitor.js';
+import { requireRole } from '../middleware/authenticate.js';
+import { assertAllowedHost, parseCheckTarget } from '../services/ssrfGuard.js';
+
+// A check makes the server open connections to a target of the user's choice,
+// so only admins manage and run them, and every target is vetted (no cloud
+// metadata; no private addresses on the cloud deployment). See ssrfGuard.
+const admin = requireRole('admin', 'super_admin');
+
+/** Throws status 400 unless kind + target is an allowed destination. */
+async function vetTarget(kind, target) {
+    const t = parseCheckTarget(kind || 'http', target);
+    await assertAllowedHost(t.host);
+}
+const fail = (res, err) => res.status(err.status === 400 ? 400 : 500).json({ error: err.status === 400 ? err.message : 'Internal server error' });
 
 export default function syntheticRoutes(pool, authenticate) {
     const router = Router();
@@ -26,10 +40,15 @@ export default function syntheticRoutes(pool, authenticate) {
     });
 
     // Create
-    router.post('/api/synthetic/checks', authenticate, async (req, res) => {
+    router.post('/api/synthetic/checks', authenticate, admin, async (req, res) => {
         const b = req.body || {};
         if (!b.name || !b.target) {
             return res.status(400).json({ error: 'name and target are required' });
+        }
+        try {
+            await vetTarget(b.kind, b.target);
+        } catch (err) {
+            return fail(res, err);
         }
         const { rows } = await pool.query(
             `INSERT INTO pgmonitoringtool.synthetic_checks
@@ -49,12 +68,22 @@ export default function syntheticRoutes(pool, authenticate) {
     });
 
     // Update
-    router.patch('/api/synthetic/checks/:id', authenticate, async (req, res) => {
+    router.patch('/api/synthetic/checks/:id', authenticate, admin, async (req, res) => {
         const id = Number(req.params.id);
         const b = req.body || {};
+        if (b.target !== undefined || b.kind !== undefined) {
+            try {
+                const { rows } = await pool.query('SELECT kind, target FROM pgmonitoringtool.synthetic_checks WHERE id = $1', [id]);
+                if (!rows[0]) return res.status(404).json({ error: 'check not found' });
+                await vetTarget(b.kind ?? rows[0].kind, b.target ?? rows[0].target);
+            } catch (err) {
+                return fail(res, err);
+            }
+        }
         const fields = [], params = [];
         const add = (col, val) => { params.push(val); fields.push(`${col} = $${params.length}`); };
         if (b.name           !== undefined) add('name',            b.name);
+        if (b.kind           !== undefined) add('kind',            b.kind);
         if (b.target         !== undefined) add('target',          b.target);
         if (b.method         !== undefined) add('method',          b.method);
         if (b.headers        !== undefined) add('headers',         JSON.stringify(b.headers));
@@ -74,14 +103,14 @@ export default function syntheticRoutes(pool, authenticate) {
     });
 
     // Delete
-    router.delete('/api/synthetic/checks/:id', authenticate, async (req, res) => {
+    router.delete('/api/synthetic/checks/:id', authenticate, admin, async (req, res) => {
         await pool.query('DELETE FROM pgmonitoringtool.synthetic_checks WHERE id = $1',
                          [Number(req.params.id)]);
         res.status(204).end();
     });
 
     // On-demand run (also the Vercel-Cron entry point)
-    router.post('/api/synthetic/checks/:id/run', authenticate, async (req, res) => {
+    router.post('/api/synthetic/checks/:id/run', authenticate, admin, async (req, res) => {
         const result = await monitor.runCheckById(Number(req.params.id));
         if (!result) return res.status(404).json({ error: 'check not found' });
         res.json(result);

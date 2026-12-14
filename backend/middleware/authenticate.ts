@@ -61,7 +61,7 @@ function checkApiKeyRateLimit(apiKey: any) {
  * Cleanup stale rate limit entries (run every 60 seconds)
  */
 function startRateLimitCleanup() {
-    setInterval(() => {
+    const timer = setInterval(() => {
         const now = Date.now();
         for (const [key, bucket] of apiKeyRateLimits.entries()) {
             if (now > bucket.resetTime) {
@@ -69,6 +69,8 @@ function startRateLimitCleanup() {
             }
         }
     }, 60 * 1000);
+    // Housekeeping only: must not keep a process (a script, a test) alive.
+    timer.unref?.();
 }
 
 // Start cleanup on module load

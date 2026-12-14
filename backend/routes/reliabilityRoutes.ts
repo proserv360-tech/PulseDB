@@ -1,6 +1,8 @@
 // @ts-nocheck
 import { Router } from 'express';
 
+import { runReadOnly } from '../core/sqlGuard.js';
+
 export default function reliabilityRoutes(authenticate, reqPool, log, validateExplainQuery) {
     const router = Router();
 
@@ -54,19 +56,12 @@ export default function reliabilityRoutes(authenticate, reqPool, log, validateEx
             const validationError = validateExplainQuery(query);
             if (validationError) return res.status(400).json({ error: validationError });
             const dbPool = await reqPool(req);
-            await dbPool.query('BEGIN TRANSACTION READ ONLY');
-            try {
-                await dbPool.query('SET LOCAL statement_timeout = 5000');
-                const result = await dbPool.query(`EXPLAIN (ANALYZE, COSTS, VERBOSE, BUFFERS, FORMAT JSON) ${query}`);
-                await dbPool.query('COMMIT');
-                res.json(result.rows[0]);
-            } catch (error) {
-                await dbPool.query('ROLLBACK');
-                throw error;
-            }
+            // EXPLAIN ANALYZE executes the query: read-only, 5 s, rolled back.
+            const result = await runReadOnly(dbPool, `EXPLAIN (ANALYZE, COSTS, VERBOSE, BUFFERS, FORMAT JSON) ${query}`);
+            res.json(result.rows[0]);
         } catch (e) {
             log('ERROR', 'Query parse error', { error: e.message });
-            res.status(400).json({ error: 'Invalid query' });
+            res.status(400).json({ error: e.status === 400 ? e.message : 'Invalid query' });
         }
     });
 

@@ -248,7 +248,7 @@ export const PanelSpecSchema = z.object({
     metricId:  z.string().min(1).max(120),
     chartType: z.enum(['line', 'area', 'bar', 'number', 'table']).default('line'),
     rangeMin:  z.number().int().min(5).max(60 * 24 * 7).default(60),
-    options:   z.record(z.unknown()).default({}),
+    options:   z.record(z.string(), z.unknown()).default({}),
 });
 export const AddPanelSchema = z.object({
     dashboardId: z.number().int().positive(),

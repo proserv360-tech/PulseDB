@@ -4,7 +4,7 @@
 
 import { authenticate } from '../../core/auth.js';
 import { reqPool } from '../../core/connectionPools.js';
-import { validateExplainQuery } from '../../core/sqlGuard.js';
+import { runReadOnly, validateExplainQuery } from '../../core/sqlGuard.js';
 import { log } from '../../services/logger.js';
 
 export default function registerPlanRegressionRoutes(app) {
@@ -24,21 +24,15 @@ export default function registerPlanRegressionRoutes(app) {
             const validationError = validateExplainQuery(query);
             if (validationError) return res.status(400).json({ error: validationError });
             const dbPool = await reqPool(req);
-            // Execute EXPLAIN in a read-only transaction with timeout
-            await dbPool.query('BEGIN TRANSACTION READ ONLY');
-            try {
-                await dbPool.query('SET LOCAL statement_timeout = 5000');
-                const result = await dbPool.query(`EXPLAIN (COSTS, FORMAT JSON) ${query}`);
-                await dbPool.query('COMMIT');
+            // EXPLAIN in a read-only transaction with a timeout, on one connection.
+            {
+                const result = await runReadOnly(dbPool, `EXPLAIN (COSTS, FORMAT JSON) ${query}`);
                 const plan = result.rows[0]['QUERY PLAN'][0];
                 const cost = plan['Plan']['Total Cost'];
                 const fingerprint = Buffer.from(query.trim().toLowerCase()).toString('base64').slice(0, 32);
                 const safeLabel = typeof label === 'string' ? label.slice(0, 120) : query.slice(0, 60);
                 planBaselines.set(fingerprint, { plan, cost, ts: new Date().toISOString(), query, label: safeLabel });
                 res.json({ fingerprint, cost, plan, message: 'Baseline captured' });
-            } catch (error) {
-                await dbPool.query('ROLLBACK');
-                throw error;
             }
         } catch (e) {
             log('ERROR', 'Regression capture error', { error: e.message });
@@ -56,12 +50,9 @@ export default function registerPlanRegressionRoutes(app) {
             const baseline = planBaselines.get(fingerprint);
 
             const dbPool = await reqPool(req);
-            // Execute EXPLAIN in a read-only transaction with timeout
-            await dbPool.query('BEGIN TRANSACTION READ ONLY');
-            try {
-                await dbPool.query('SET LOCAL statement_timeout = 5000');
-                const result = await dbPool.query(`EXPLAIN (COSTS, FORMAT JSON) ${query}`);
-                await dbPool.query('COMMIT');
+            // EXPLAIN in a read-only transaction with a timeout, on one connection.
+            {
+                const result = await runReadOnly(dbPool, `EXPLAIN (COSTS, FORMAT JSON) ${query}`);
                 const currentPlan = result.rows[0]['QUERY PLAN'][0];
                 const currentCost = currentPlan['Plan']['Total Cost'];
 
@@ -79,9 +70,6 @@ export default function registerPlanRegressionRoutes(app) {
                     current: { cost: currentCost, plan: currentPlan },
                     regression,
                 });
-            } catch (error) {
-                await dbPool.query('ROLLBACK');
-                throw error;
             }
         } catch (e) {
             log('ERROR', 'Regression compare error', { error: e.message });

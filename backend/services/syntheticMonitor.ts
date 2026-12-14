@@ -17,6 +17,7 @@
  */
 
 import { setTimeout as sleep } from 'node:timers/promises';
+import { assertAllowedHost, parseCheckTarget } from './ssrfGuard.js';
 
 const DEFAULT_TIMEOUT_MS = 10_000;
 
@@ -81,10 +82,14 @@ export class SyntheticMonitor {
         const timeoutMs = check.timeout_ms || DEFAULT_TIMEOUT_MS;
         let result;
         try {
-            if (check.kind === 'tcp') {
-                result = await this._probeTcp(check.target, timeoutMs);
+            // Checked again on every run, not only when saved: a name can
+            // resolve to an internal or cloud-metadata address later.
+            const target = parseCheckTarget(check.kind, check.target);
+            await assertAllowedHost(target.host);
+            if (target.kind === 'tcp') {
+                result = await this._probeTcp(`${target.host}:${target.port}`, timeoutMs);
             } else {
-                result = await this._probeHttp(check, timeoutMs);
+                result = await this._probeHttp({ ...check, target: target.url }, timeoutMs);
             }
         } catch (err) {
             result = { ok: false, error: err.message };
@@ -105,6 +110,9 @@ export class SyntheticMonitor {
                 headers: check.headers || {},
                 body:    check.body   || undefined,
                 signal:  controller.signal,
+                // A redirect could point at an internal address the target
+                // check never saw: report the 3xx instead of following it.
+                redirect: 'manual',
             });
             const text = await resp.text().catch(() => '');
             return {

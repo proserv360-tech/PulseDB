@@ -11,6 +11,10 @@ import { log } from '../services/logger.js';
 const DANGEROUS_SQL =
     /\b(INSERT|UPDATE|DELETE|DROP|TRUNCATE|CREATE|ALTER|GRANT|REVOKE|COPY|EXECUTE|DO\b|CALL|NOTIFY|LISTEN|LOAD|LOCK\s+TABLE|CHECKPOINT|SECURITY\s+LABEL|SET\s+ROLE|RESET\s+ALL)\b/i;
 
+// Functions with side effects, callable from a plain SELECT.
+const SIDE_EFFECT_FUNCTIONS =
+    /\b(pg_terminate_backend|pg_cancel_backend|pg_reload_conf|pg_rotate_logfile|pg_switch_wal|pg_create_restore_point|pg_promote|pg_wal_replay_(pause|resume)|pg_log_backend_memory_contexts|pg_stat_reset\w*|pg_advisory\w*|pg_try_advisory\w*|pg_notify|pg_logical_emit_message|pg_replication_origin\w*|pg_create_\w*replication_slot|pg_drop_replication_slot|pg_copy_\w*replication_slot|pg_sleep\w*|pg_file_\w+|pg_ls_\w+|pg_import_system_collations|setval|nextval|set_config|lo_\w+|dblink\w*|txid_current|pg_current_xact_id)\s*\(/i;
+
 // Additional bypass patterns to detect SQL injection attempts.
 //
 // Note: the previous /\$\d+/ rule was removed — $1/$2/$N is the standard
@@ -51,6 +55,14 @@ export function validateExplainQuery(sql) {
     // Check for dangerous operations
     if (DANGEROUS_SQL.test(stripped)) {
         return 'Query contains disallowed SQL operations (only SELECT is allowed here)';
+    }
+    // A SELECT can still act through functions, and EXPLAIN ANALYZE really runs
+    // the query. Several of these work even in a read-only transaction
+    // (pg_terminate_backend disconnects every session it is given).
+    // Quoted names ("pg_sleep"(1)) call the same function; U&"..." can spell it
+    // with escapes, so it is refused outright.
+    if (/U&"/i.test(stripped) || SIDE_EFFECT_FUNCTIONS.test(stripped.replace(/"/g, ''))) {
+        return 'Query calls a function that changes server state (only plain SELECT queries can be analyzed)';
     }
 
     // Check for injection bypass patterns
@@ -106,4 +118,31 @@ export function validateConsoleQuery(sql, role) {
     }
 
     return null;
+}
+
+/**
+ * Run `sql` on ONE pooled connection inside a read-only transaction with a
+ * statement timeout, then always roll back, so nothing it did is kept.
+ *
+ * pool.query() hands each statement to whichever connection is free: sending
+ * BEGIN / SET LOCAL / the query / COMMIT that way protected nothing, and could
+ * leave a stray open transaction on a pooled connection for later requests.
+ */
+export async function runReadOnly(pgPool, sql, { timeoutMs = 5000 } = {}) {
+    if (typeof pgPool?.connect !== 'function') {
+        throw Object.assign(new Error('Query plans are available for PostgreSQL connections only'), { status: 400 });
+    }
+    const client = await pgPool.connect();
+    let broken = false;
+    try {
+        await client.query('BEGIN TRANSACTION READ ONLY');
+        await client.query(`SET LOCAL statement_timeout = ${Math.max(1, Math.floor(Number(timeoutMs) || 5000))}`);
+        return await client.query(sql);
+    } finally {
+        await client.query('ROLLBACK').catch(() => {
+            broken = true;
+        });
+        // A connection that could not roll back is discarded, not reused.
+        client.release(broken ? new Error('rollback failed') : undefined);
+    }
 }

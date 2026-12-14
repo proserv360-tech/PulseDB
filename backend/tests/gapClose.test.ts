@@ -415,22 +415,35 @@ describe('syntheticRoutes', () => {
         }
     });
 
-    it('POST /api/synthetic/checks rejects payload missing name', async () => {
+    /** POST a check as a user with `role`; returns the HTTP status. */
+    async function postCheck(role, body) {
         const stubPool = { query: async () => ({ rows: [{ id: 1 }] }) };
         const app = express();
         app.use(express.json());
-        app.use(syntheticRoutes(stubPool, (_req, _res, next) => next()));
+        app.use(syntheticRoutes(stubPool, (req, _res, next) => ((req.user = { id: 1, role }), next())));
         const server = http.createServer(app).listen(0);
         const { port } = server.address();
         try {
             const r = await fetch(`http://127.0.0.1:${port}/api/synthetic/checks`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ target: 'https://x' }),
+                body: JSON.stringify(body),
             });
-            assert.equal(r.status, 400);
+            return r.status;
         } finally {
             server.close();
         }
+    }
+
+    it('POST /api/synthetic/checks rejects payload missing name', async () => {
+        assert.equal(await postCheck('admin', { target: 'https://x' }), 400);
+    });
+
+    it('POST /api/synthetic/checks is for admins only (a check makes the server open connections)', async () => {
+        assert.equal(await postCheck('viewer', { name: 'n', target: 'https://example.com/' }), 403);
+    });
+
+    it('POST /api/synthetic/checks refuses cloud metadata targets', async () => {
+        assert.equal(await postCheck('admin', { name: 'n', target: 'http://169.254.169.254/latest/meta-data/' }), 400);
     });
 });

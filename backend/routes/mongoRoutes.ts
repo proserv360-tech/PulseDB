@@ -578,7 +578,8 @@ export default function mongoRoutes(pool, authenticate, getMongoClient, CONNECTI
                 const oplogColl = localDb.collection('oplog.rs');
 
                 const count = await oplogColl.countDocuments();
-                const stats = await oplogColl.stats();
+                // Collection.stats() was removed in driver 7; collStats returns the same fields.
+                const stats = await localDb.command({ collStats: 'oplog.rs' });
                 const firstEntry = await oplogColl.find({}).sort({ ts: 1 }).limit(1).next();
                 const lastEntry = await oplogColl.find({}).sort({ ts: -1 }).limit(1).next();
 
