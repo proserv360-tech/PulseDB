@@ -186,9 +186,29 @@ function applyMongoOverride(base, overrideDb) {
 }
 
 /**
+ * Pass as the userId to look up any connection, whoever owns it. Only for
+ * internal background work (alert monitoring, samplers, scheduled backups):
+ * never with an ID that came from a request.
+ */
+export const SYSTEM_ACCESS = Symbol('pulsedb.systemAccess');
+
+/**
+ * Connections are private to the user who added them (admins included: other
+ * users' connections are only listed on the admin page). Every request-driven
+ * lookup goes through here, so a connection ID in a URL or body can never reach
+ * someone else's database.
+ */
+export function userOwnsConnection(conn, userId) {
+    if (userId === SYSTEM_ACCESS) return true;
+    if (userId === null || userId === undefined || userId === '') return false;
+    return String(conn.userId) === String(userId);
+}
+
+/**
  * Resolve a connection object from the cache (or DB refresh).
  * @param {number|string|null} connectionId - explicit connection ID
- * @param {number|null} userId - the authenticated user's ID (for per-user fallback)
+ * @param {number|symbol|null} userId - the authenticated user's ID (or SYSTEM_ACCESS).
+ *   Only that user's own connections resolve; anything else is "not found".
  */
 export async function resolveConnection(connectionId, userId) {
     if (!connectionId) {
@@ -207,7 +227,9 @@ export async function resolveConnection(connectionId, userId) {
         );
         conn = getConnections().find((c) => c.id === id);
     }
-    if (!conn) throw new Error(`Connection ${id} not found`);
+    // Same message whether it does not exist or belongs to someone else, so IDs
+    // cannot be probed.
+    if (!conn || !userOwnsConnection(conn, userId)) throw new Error(`Connection ${id} not found`);
     return conn;
 }
 

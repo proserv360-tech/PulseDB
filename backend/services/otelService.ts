@@ -206,10 +206,27 @@ export async function deleteOldMetrics(pool, retentionDays) {
  * @param {{startTime?: number, endTime?: number}} opts
  * @returns {Promise<Array<{bucket: Date, avg: number, min: number, max: number, p95: number, count: number}>>}
  */
+const UNIT_SECONDS = { second: 1, minute: 60, hour: 3600, day: 86_400 };
+
+/**
+ * "5 minutes", "1 hour", "30 seconds", "1 day" -> seconds (1 second to 31 days).
+ * Anything else throws an error with status 400.
+ */
+export function parseBucketInterval(interval) {
+    const m = /^\s*(\d{1,6})\s*(second|minute|hour|day)s?\s*$/i.exec(String(interval ?? ''));
+    const secs = m ? Number(m[1]) * UNIT_SECONDS[m[2].toLowerCase()] : NaN;
+    if (!Number.isFinite(secs) || secs < 1 || secs > 31 * 86_400) {
+        throw Object.assign(new Error('interval must look like "5 minutes", "1 hour" or "1 day"'), { status: 400 });
+    }
+    return secs;
+}
+
 export async function getMetricStats(pool, metricName, interval = '5 minutes', opts = {}) {
     if (!metricName || typeof metricName !== 'string') {
         throw new Error('metricName is required');
     }
+    // Never put the interval text into the SQL: it comes from the request.
+    const bucketSeconds = parseBucketInterval(interval);
 
     const conditions = ['name = $1'];
     const params = [metricName];
@@ -224,10 +241,12 @@ export async function getMetricStats(pool, metricName, interval = '5 minutes', o
     }
 
     const where = `WHERE ${conditions.join(' AND ')}`;
+    params.push(bucketSeconds);
+    const secs = `$${params.length}::double precision`;
 
     const res = await pool.query(
         `SELECT
-            date_trunc('${interval}'::text, timestamp) as bucket,
+            to_timestamp(floor(extract(epoch from timestamp) / ${secs}) * ${secs}) as bucket,
             ROUND(AVG(value)::numeric, 2) as avg,
             MIN(value) as min,
             MAX(value) as max,

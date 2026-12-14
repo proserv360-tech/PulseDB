@@ -8,7 +8,7 @@ import EmailNotificationService from '../services/emailService.js';
 import { log } from '../services/logger.js';
 import { pool } from './adminPool.js';
 import { CONFIG } from './config.js';
-import { getPool } from './connectionPools.js';
+import { getPool, SYSTEM_ACCESS } from './connectionPools.js';
 import { getConnections, syncConnectionsCache } from './connectionStore.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -51,7 +51,7 @@ async function alertMonitoringTargets() {
         _credWarned.delete(conn.id); // recovered — allow a fresh warning later
 
         try {
-            targets.push({ id: conn.id, name: conn.name, pool: await getPool(conn.id) });
+            targets.push({ id: conn.id, name: conn.name, pool: await getPool(conn.id, SYSTEM_ACCESS) });
         } catch (err) {
             log('DEBUG', 'Skipping unreachable connection for alert monitoring', {
                 connection: conn.name,

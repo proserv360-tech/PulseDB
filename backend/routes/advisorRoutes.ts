@@ -57,7 +57,7 @@ export default function advisorRoutes(pool, authenticate, getPool) {
                     return res.status(400).json({ error: 'connectionId required' });
                 }
 
-                const pgPool = getPool ? getPool(connectionId) : null;
+                const pgPool = getPool ? await getPool(connectionId, req.user?.id).catch(() => null) : null;
                 if (!pgPool) {
                     return res.status(404).json({ error: 'connection not found' });
                 }
@@ -95,7 +95,7 @@ export default function advisorRoutes(pool, authenticate, getPool) {
                     return res.status(400).json({ error: 'connectionId required' });
                 }
 
-                const pgPool = getPool ? getPool(connectionId) : null;
+                const pgPool = getPool ? await getPool(connectionId, req.user?.id).catch(() => null) : null;
                 if (!pgPool) {
                     return res.status(404).json({ error: 'connection not found' });
                 }
@@ -133,7 +133,7 @@ export default function advisorRoutes(pool, authenticate, getPool) {
                     return res.status(400).json({ error: 'connectionId required' });
                 }
 
-                const pgPool = getPool ? getPool(connectionId) : null;
+                const pgPool = getPool ? await getPool(connectionId, req.user?.id).catch(() => null) : null;
                 if (!pgPool) {
                     return res.status(404).json({ error: 'connection not found' });
                 }

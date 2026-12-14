@@ -98,6 +98,7 @@ export default function workbookRoutes(pool, authenticate, getPool) {
                     workbookId,
                     workspaceId: req.workspace.id,
                     getPool,
+                    userId: req.user?.id,
                 });
                 res.json(summary);
             } catch (err) { next(err); }

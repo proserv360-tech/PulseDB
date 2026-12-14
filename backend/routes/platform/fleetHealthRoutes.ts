@@ -39,7 +39,7 @@ export default function registerFleetHealthRoutes(app) {
                         // path measures the query round-trip, which is the number
                         // someone reading a dashboard thinks they are looking at.
                         if (dbType !== 'mongodb' && dbType !== 'mysql' && dbType !== 'mariadb') {
-                            const warm = await getPool(conn.id);
+                            const warm = await getPool(conn.id, req.user.id);
                             const t0 = Date.now();
                             await warm.query('SELECT 1');
                             return {

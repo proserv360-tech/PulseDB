@@ -6,7 +6,7 @@
 import { scheduleAuditExport } from '../services/auditExport.js';
 import { log } from '../services/logger.js';
 import { pool } from './adminPool.js';
-import { getPool } from './connectionPools.js';
+import { getPool, SYSTEM_ACCESS } from './connectionPools.js';
 
 export function startBackgroundJobs() {
     // ── Scheduled audit-log export (no-op when AUDIT_EXPORT_BUCKET unset) ────────
@@ -21,7 +21,8 @@ export function startBackgroundJobs() {
         (async () => {
             try {
                 const { startWaitEventSampler } = await import('../services/waitEventSampler.js');
-                startWaitEventSampler({ pool, getPool });
+                // Background sampling covers every connection, so it uses system access.
+                startWaitEventSampler({ pool, getPool: (id) => getPool(id, SYSTEM_ACCESS) });
             } catch (err) {
                 log('WARN', `Wait-event sampler not started: ${err.message}`);
             }

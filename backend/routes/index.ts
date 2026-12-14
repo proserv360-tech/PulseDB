@@ -128,7 +128,7 @@ export default function mountFeatureRoutes(app) {
         app.use(prefix, queryAdvisorRoutes(pool, authenticate, reqPool));
         app.use(
             prefix,
-            backupRoutes(pool, authenticate, (connectionId) => resolveConnection(connectionId, null)),
+            backupRoutes(pool, authenticate, (connectionId, userId) => resolveConnection(connectionId, userId)),
         );
         app.use(prefix, metricsRoutes(pool, authenticate));
         app.use(prefix, schemaRoutes(pool, authenticate, reqPool));

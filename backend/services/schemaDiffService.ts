@@ -771,8 +771,8 @@ export async function compareConnections(
     getPool,
     { leftConnectionId, rightConnectionId, leftSchema = 'public', rightSchema = 'public' } = {}
 ) {
-    const leftPool = getPool(leftConnectionId);
-    const rightPool = getPool(rightConnectionId);
+    const leftPool = await Promise.resolve(getPool(leftConnectionId)).catch(() => null);
+    const rightPool = await Promise.resolve(getPool(rightConnectionId)).catch(() => null);
 
     if (!leftPool) throw new Error('Left connection not found');
     if (!rightPool) throw new Error('Right connection not found');

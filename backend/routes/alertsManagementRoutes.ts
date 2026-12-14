@@ -1,6 +1,7 @@
 // @ts-nocheck
 import { Router } from 'express';
 import crypto from 'crypto';
+import { SYSTEM_ACCESS } from '../core/connectionPools.js';
 
 export default function alertsManagementRoutes(
     pool, authenticate, requireRole, requireScreen,
@@ -157,7 +158,7 @@ export default function alertsManagementRoutes(
                 const { runDueBackups } = await import('../services/backupExecutor.js');
                 const { listSchedules } = await import('../services/backupService.js');
                 const schedules = await listSchedules({ workspaceId: 'default' });
-                await runDueBackups({ schedules, resolveConn: (cid) => resolveConnection(cid, null) });
+                await runDueBackups({ schedules, resolveConn: (cid) => resolveConnection(cid, SYSTEM_ACCESS) });
             } catch (e) { log('WARN', 'backup sweep failed', { error: e.message }); }
             res.json({ success: true, timestamp: new Date().toISOString(), message: 'Monitoring cycle completed', agent });
         } catch (e) {

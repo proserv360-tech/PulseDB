@@ -39,7 +39,7 @@ export default function schemaDiffRoutes(pool, authenticate, getPool) {
                     return res.status(400).json({ error: 'connectionId required' });
                 }
 
-                const pgPool = getPool ? getPool(connectionId) : null;
+                const pgPool = getPool ? await getPool(connectionId, req.user?.id).catch(() => null) : null;
                 if (!pgPool) {
                     return res.status(404).json({ error: 'connection not found' });
                 }
@@ -79,7 +79,7 @@ export default function schemaDiffRoutes(pool, authenticate, getPool) {
                     });
                 }
 
-                const result = await compareConnections(getPool, {
+                const result = await compareConnections((id) => getPool(id, req.user?.id), {
                     leftConnectionId,
                     rightConnectionId,
                     leftSchema,

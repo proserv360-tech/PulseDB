@@ -57,7 +57,7 @@ export default function explainRoutes(
                     return res.status(400).json({ error: 'connectionId and sql required' });
                 }
                 const pgPool = getPool
-                    ? getPool(connectionId)
+                    ? await getPool(connectionId, req.user?.id).catch(() => null)
                     : CONNECTIONS?.[connectionId];
                 if (!pgPool) return res.status(404).json({ error: 'connection not found' });
 
@@ -134,7 +134,7 @@ export default function explainRoutes(
                         error: 'connectionId, database, collection required'
                     });
                 }
-                const client = getMongoClient ? getMongoClient(connectionId) : null;
+                const client = getMongoClient ? await getMongoClient(connectionId, req.user?.id).catch(() => null) : null;
                 if (!client) return res.status(404).json({ error: 'connection not found' });
 
                 const { plan } = await captureMongoPlan({

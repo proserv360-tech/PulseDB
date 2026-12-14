@@ -128,6 +128,7 @@ export default function otelRoutes(pool, authenticate, requireRole) {
             const stats = await getMetricStats(pool, name, interval, opts);
             res.json({ metric: name, stats });
         } catch (err) {
+            if (err.status === 400) return res.status(400).json({ error: err.message });
             log('ERROR', 'Failed to get metric stats', { error: err.message });
             res.status(500).json({ error: 'Internal server error', requestId: req.id });
         }

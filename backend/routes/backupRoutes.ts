@@ -45,6 +45,10 @@ export default function backupRoutes(pool, authenticate, resolveConn = null) {
                 const { connectionId, cadence, target, targetUri } = req.body || {};
                 if (!connectionId || !cadence)
                     return res.status(400).json({ error: 'connectionId and cadence required' });
+                // Only your own connections can be backed up (the scheduled run uses system access).
+                if (!resolveConn) return res.status(503).json({ error: 'resolver_unavailable' });
+                const owned = await resolveConn(connectionId, req.user?.id).catch(() => null);
+                if (!owned) return res.status(404).json({ error: 'connection not found' });
                 const row = await createSchedule({
                     workspaceId: req.workspace.id,
                     connectionId,
@@ -96,7 +100,7 @@ export default function backupRoutes(pool, authenticate, resolveConn = null) {
                 const schedule = schedules.find((x) => Number(x.id) === id);
                 if (!schedule) return res.status(404).json({ error: 'Not found' });
                 const { runBackup } = await import('../services/backupExecutor.js');
-                const conn = await resolveConn(schedule.connection_id);
+                const conn = await resolveConn(schedule.connection_id, req.user?.id);
                 res.json(await runBackup({ conn, schedule }));
             } catch (err) {
                 next(err);
@@ -125,7 +129,7 @@ export default function backupRoutes(pool, authenticate, resolveConn = null) {
                 const { restoreCommandFor } = await import('../services/backupExecutor.js');
                 const schedules = await listSchedules({ workspaceId: req.workspace.id });
                 const schedule = schedules.find((x) => Number(x.id) === id);
-                const conn = resolveConn && schedule ? await resolveConn(schedule.connection_id).catch(() => ({})) : {};
+                const conn = resolveConn && schedule ? await resolveConn(schedule.connection_id, req.user?.id).catch(() => ({})) : {};
                 res.json({ command: restoreCommandFor(rows[0], conn) });
             } catch (err) {
                 next(err);

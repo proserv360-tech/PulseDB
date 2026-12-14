@@ -18,6 +18,7 @@ import { swallow } from '../../services/errorHandling.js';
 import { log } from '../../services/logger.js';
 import { recordFailedLogin, revokeSession } from '../../services/sessionService.js';
 import { getUserByUsername } from '../../services/userService.js';
+import { exposeResetTokenForDev } from '../../core/resetTokenPolicy.js';
 
 export default function registerAuthRoutes(app) {
     // ─────────────────────────────────────────────────────────────────────────────
@@ -298,10 +299,9 @@ export default function registerAuthRoutes(app) {
             res.json({
                 success: true,
                 message: 'If the account exists, a reset link has been sent.',
-                // Debug only — never exposed in production. The dev convenience
-                // also leaks the existence of the account in non-prod environments;
-                // do not log it anywhere else.
-                ...(devToken && process.env.NODE_ENV !== 'production' && { resetToken: devToken }),
+                // Local development only, and only when asked for: returning the
+                // token lets anyone reset any account (see core/resetTokenPolicy).
+                ...(devToken && exposeResetTokenForDev() && { resetToken: devToken }),
             });
         };
 

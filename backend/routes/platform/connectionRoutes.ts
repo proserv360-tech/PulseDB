@@ -1241,7 +1241,7 @@ export default function registerConnectionRoutes(app) {
             // the global cache, skip the DB query entirely (saves ~50-200ms per refresh)
             if (userActiveId) {
                 const cached = getConnections().find((c) => c.id === userActiveId);
-                if (cached) {
+                if (cached && String(cached.userId) === String(req.user.id)) {
                     return res.json({ connectionId: cached.id, connection: sanitizeConn(cached) });
                 }
             }

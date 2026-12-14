@@ -99,10 +99,10 @@ export async function getWorkbook({ workbookId, workspaceId }) {
  * comparable wall-clock numbers without cache effects from concurrent
  * statements on the same backend).
  */
-export async function runVariants({ workbookId, workspaceId, getPool }) {
+export async function runVariants({ workbookId, workspaceId, getPool, userId }) {
     const wb = await getWorkbook({ workbookId, workspaceId });
     if (!wb) throw new Error('workbook not found');
-    const pool = typeof getPool === 'function' ? await getPool(wb.connection_id) : null;
+    const pool = typeof getPool === 'function' ? await getPool(wb.connection_id, userId) : null;
     if (!pool) throw new Error('connection pool unavailable');
 
     const runs = [];
