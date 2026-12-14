@@ -12,6 +12,8 @@ import {
 } from 'lucide-react';
 import { THEME, useAdaptiveTheme, useGlobalRefresh, metricValue } from '../../../utils/theme';
 import { fetchData, postData, deleteData } from '../../../utils/api';
+import { useAuth } from '../../../context/AuthContext';
+import { useDemo } from '../../../context/DemoContext';
 
 /* ─────────────────────────────────────────────────────────────────
    PulseDB v3 – Advanced Monitoring & Alert Intelligence Platform
@@ -111,8 +113,8 @@ const SeverityBadge = ({ severity, small }) => {
   );
 };
 
-const Toggle = ({ on, onChange, accent = THEME.primary }) => (
-    <button onClick={onChange} style={{ width: 36, height: 20, borderRadius: 16, border: 'none', cursor: 'pointer', padding: 0, background: on ? accent : THEME.glassBorder, position: 'relative', transition: 'background 0.25s', outline: 'none', flexShrink: 0 }} aria-checked={on} role="switch">
+const Toggle = ({ on, onChange, accent = THEME.primary, disabled = false, title = undefined }) => (
+    <button onClick={disabled ? undefined : onChange} disabled={disabled} title={title} style={{ width: 36, height: 20, borderRadius: 16, border: 'none', cursor: disabled ? 'not-allowed' : 'pointer', padding: 0, background: on ? accent : THEME.glassBorder, position: 'relative', transition: 'background 0.25s', outline: 'none', flexShrink: 0, opacity: disabled ? 0.6 : 1 }} aria-checked={on} aria-disabled={disabled} role="switch">
       <span style={{ width: 14, height: 14, borderRadius: '50%', background: '#fff', position: 'absolute', top: 3, left: on ? 19 : 3, transition: 'left 0.2s cubic-bezier(.4,0,.2,1)', boxShadow: '0 4px 20px rgba(0,0,0,0.08), 0 1px 4px rgba(0,0,0,0.04)' }} />
     </button>
 );
@@ -169,6 +171,13 @@ const MetricCard = ({ metricKey, data }) => {
 // ─────────────────────────────────────────────────────────────────
 const PULSEDBDashboard = () => {
   useAdaptiveTheme();
+  // Alert rules are global settings: only admins may change them, and the API
+  // answers 403 to anyone else. Everyone else gets the list read-only instead
+  // of controls that fail.
+  const { currentUser: authUser } = useAuth();
+  const { isDemo, demoUser } = useDemo();
+  const viewer = authUser || (isDemo ? demoUser : null);
+  const canManageRules = ['admin', 'super_admin'].includes(viewer?.role);
   // Note: useGlobalRefresh will be added after loadAlerts is defined
   const [activeTab, setActiveTab]               = useState('active');
   const [showCreateModal, setShowCreateModal]   = useState(false);
@@ -444,7 +453,7 @@ const PULSEDBDashboard = () => {
   // reload on failure so the screen never disagrees with the database.
   const toggleRule = async (id) => {
     const rule = alertRules.find(r => r.id === id);
-    if (!rule) return;
+    if (!rule || !canManageRules) return;
     const next = !rule.active;
     setAlertRules(prev => prev.map(r => r.id === id ? { ...r, active: next } : r));
     try {
@@ -457,6 +466,7 @@ const PULSEDBDashboard = () => {
   };
 
   const deleteRule = async (id) => {
+    if (!canManageRules) return;
     const snapshot = alertRules;
     setAlertRules(prev => prev.filter(r => r.id !== id));
     try {
@@ -873,16 +883,21 @@ const PULSEDBDashboard = () => {
         <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16, alignItems: 'center' }}>
           <div>
             <div style={{ fontSize: 13, color: THEME.textMain, fontWeight: 700, marginBottom: 3 }}>Alert Rules</div>
-            <div style={{ fontSize: 11, color: THEME.textMuted }}>{stats.activeRules} active / {alertRules.length} total</div>
+            <div style={{ fontSize: 11, color: THEME.textMuted }}>
+              {stats.activeRules} active / {alertRules.length} total
+              {!canManageRules && <span> · Read only: an admin manages alert rules</span>}
+            </div>
           </div>
-          <button onClick={() => { setEditingRule(null); setShowCreateModal(true); }} style={css.btn('primary')}><Plus size={12} /> New Rule</button>
+          {canManageRules && (
+            <button onClick={() => { setEditingRule(null); setShowCreateModal(true); }} style={css.btn('primary')}><Plus size={12} /> New Rule</button>
+          )}
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 20, marginBottom: 20 }}>
           {alertRules.map(rule => {
             const s = SEVERITY[rule.severity] || SEVERITY.info;
             return (
                 <div key={rule.id} style={{ ...css.card, padding: '22px 28px', display: 'flex', alignItems: 'center', gap: 18, borderLeft: `2px solid ${rule.active ? s.color : THEME.glassBorder}`, opacity: rule.active ? 1 : 0.55 }}>
-                  <Toggle on={rule.active} onChange={() => toggleRule(rule.id)} accent={s.color} />
+                  <Toggle on={rule.active} onChange={() => toggleRule(rule.id)} accent={s.color} disabled={!canManageRules} title={canManageRules ? undefined : 'Only an admin can turn rules on or off'} />
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 22, marginBottom: 5 }}>
                       <span style={{ fontSize: 13, color: THEME.textMain, fontWeight: 700 }}>{rule.name}</span>
@@ -909,10 +924,12 @@ const PULSEDBDashboard = () => {
                         <ChannelDot active={rule.channels?.pagerduty} label="PagerDuty" />
                       </div>
                     </div>
-                    <div style={{ display: 'flex', gap: 4 }}>
-                      <button onClick={() => openEditRule(rule)} style={{ background: 'none', border: 'none', color: THEME.textMuted, cursor: 'pointer', padding: 4, borderRadius: 16 }} onMouseEnter={e => e.currentTarget.style.color=THEME.textMain} onMouseLeave={e => e.currentTarget.style.color=THEME.textMuted}><Edit3 size={14} /></button>
-                      <button onClick={() => deleteRule(rule.id)} style={{ background: 'none', border: 'none', color: THEME.textMuted, cursor: 'pointer', padding: 4, borderRadius: 16 }} onMouseEnter={e => e.currentTarget.style.color=SEVERITY.critical.color} onMouseLeave={e => e.currentTarget.style.color=THEME.textMuted}><Trash2 size={14} /></button>
-                    </div>
+                    {canManageRules && (
+                      <div style={{ display: 'flex', gap: 4 }}>
+                        <button onClick={() => openEditRule(rule)} style={{ background: 'none', border: 'none', color: THEME.textMuted, cursor: 'pointer', padding: 4, borderRadius: 16 }} onMouseEnter={e => e.currentTarget.style.color=THEME.textMain} onMouseLeave={e => e.currentTarget.style.color=THEME.textMuted}><Edit3 size={14} /></button>
+                        <button onClick={() => deleteRule(rule.id)} style={{ background: 'none', border: 'none', color: THEME.textMuted, cursor: 'pointer', padding: 4, borderRadius: 16 }} onMouseEnter={e => e.currentTarget.style.color=SEVERITY.critical.color} onMouseLeave={e => e.currentTarget.style.color=THEME.textMuted}><Trash2 size={14} /></button>
+                      </div>
+                    )}
                   </div>
                 </div>
             );

@@ -17,6 +17,8 @@ import {
     getAppById,
     updateApp,
     deleteApp,
+    regenerateAppKey,
+    workspaceForNewApp,
     listEvents,
     getEventStats,
     getAppDashboard,
@@ -58,6 +60,20 @@ export default function sdkRoutes(pool, authenticate, requireScreen) {
     const isAuth = [authenticate];
     const sdkAuth = sdkAuthenticate(pool);
 
+    // SDK apps (PulseDB Agent keys included) belong to the user who created
+    // them. Admins manage every app; anyone else only their own. Returns the
+    // owner id to filter by, or null for no filter.
+    const ownerScope = (req) => (['admin', 'super_admin'].includes(req.user?.role) ? null : (req.user?.id ?? -1));
+    // Loads an app the caller may see, or null. Routes answer 404 for both
+    // cases, so app ids cannot be probed.
+    const loadOwnApp = async (req, appId) => {
+        const app = await getAppById(pool, appId);
+        if (!app) return null;
+        const owner = ownerScope(req);
+        if (owner !== null && String(app.created_by) !== String(owner)) return null;
+        return app;
+    };
+
     /* ────────────────────────────────────────────────────────────────────────
        A) SDK Management Routes (require JWT auth + admin screen)
        ──────────────────────────────────────────────────────────────────────── */
@@ -77,11 +93,23 @@ export default function sdkRoutes(pool, authenticate, requireScreen) {
                 });
             }
 
+            // The workspace the app's spans go to, recorded now (see
+            // workspaceOfApp). Never taken from the body's config.
+            let workspaceId;
+            try {
+                const named = Number(req.headers['x-workspace-id'] || req.query?.workspace || 0);
+                workspaceId = await workspaceForNewApp(pool, req.user, Number.isFinite(named) && named > 0 ? named : 0);
+            } catch (e) {
+                if (e.status) return res.status(e.status).json({ error: e.message });
+                throw e;
+            }
+            const { workspaceId: _ignored, ...clientConfig } = config && typeof config === 'object' ? config : {};
+
             const result = await registerApp(pool, {
                 name,
                 appType,
                 environment,
-                config: config || {},
+                config: workspaceId ? { ...clientConfig, workspaceId } : clientConfig,
                 createdBy: req.user.id,
             });
 
@@ -103,6 +131,7 @@ export default function sdkRoutes(pool, authenticate, requireScreen) {
             const { status, page = 1, limit = 20 } = req.query;
 
             const result = await listApps(pool, {
+                createdBy: ownerScope(req) ?? undefined,
                 status,
                 page: parseInt(page),
                 limit: parseInt(limit),
@@ -123,7 +152,7 @@ export default function sdkRoutes(pool, authenticate, requireScreen) {
         try {
             const { appId } = req.params;
 
-            const appDetails = await getAppById(pool, appId);
+            const appDetails = await loadOwnApp(req, appId);
             if (!appDetails) {
                 return res.status(404).json({ error: 'App not found' });
             }
@@ -155,7 +184,7 @@ export default function sdkRoutes(pool, authenticate, requireScreen) {
                 environment,
                 status,
                 config,
-            });
+            }, ownerScope(req));
 
             if (!result) {
                 return res.status(404).json({ error: 'App not found' });
@@ -177,7 +206,7 @@ export default function sdkRoutes(pool, authenticate, requireScreen) {
         try {
             const { appId } = req.params;
 
-            const result = await deleteApp(pool, appId);
+            const result = await deleteApp(pool, appId, ownerScope(req));
             if (!result) {
                 return res.status(404).json({ error: 'App not found' });
             }
@@ -200,14 +229,23 @@ export default function sdkRoutes(pool, authenticate, requireScreen) {
             const { appId } = req.params;
             const { eventType, severity, search, from, to, page = 1, limit = 50 } = req.query;
 
-            const result = await listEvents(pool, appId, {
+            if (!(await loadOwnApp(req, appId))) {
+                return res.status(404).json({ error: 'App not found' });
+            }
+
+            // listEvents takes a single filters object. The app id used to be
+            // passed as its own argument, where it was ignored, so every app's
+            // events came back.
+            const pageSize = Math.min(parseInt(limit) || 50, 100);
+            const result = await listEvents(pool, {
+                appId,
                 eventType,
                 severity,
                 search,
-                from: from ? new Date(from) : undefined,
-                to: to ? new Date(to) : undefined,
-                page: parseInt(page),
-                limit: Math.min(parseInt(limit), 100),
+                fromDate: from ? new Date(from) : undefined,
+                toDate: to ? new Date(to) : undefined,
+                limit: pageSize,
+                offset: (Math.max(parseInt(page) || 1, 1) - 1) * pageSize,
             });
 
             res.json(result);
@@ -233,6 +271,10 @@ export default function sdkRoutes(pool, authenticate, requireScreen) {
                 });
             }
 
+            if (!(await loadOwnApp(req, appId))) {
+                return res.status(404).json({ error: 'App not found' });
+            }
+
             const result = await getEventStats(pool, {
                 appId,
                 fromDate: from ? new Date(from) : undefined,
@@ -255,26 +297,19 @@ export default function sdkRoutes(pool, authenticate, requireScreen) {
         try {
             const { appId } = req.params;
 
-            const app = await getAppById(pool, appId);
-            if (!app) {
+            // Rotates the key on the existing row. This used to insert a second
+            // app that copied the original (owner included) and hand its key to
+            // whoever asked, with no owner check.
+            const result = await regenerateAppKey(pool, appId, ownerScope(req));
+            if (!result) {
                 return res.status(404).json({ error: 'App not found' });
             }
-
-            // Re-register to generate a new key
-            const result = await registerApp(pool, {
-                id: appId,
-                name: app.name,
-                appType: app.app_type,
-                environment: app.environment,
-                config: app.config,
-                createdBy: app.created_by,
-            });
 
             log('INFO', 'SDK key regenerated', { appId, regeneratedBy: req.user.id });
             res.json({
                 message: 'New SDK key generated',
-                apiKey: result.apiKey,
-                app: result,
+                apiKey: result.key,
+                app: result.record,
             });
         } catch (err) {
             log('ERROR', 'Failed to regenerate SDK key', { error: err.message, appId: req.params.appId });

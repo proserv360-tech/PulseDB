@@ -28,7 +28,7 @@ import {
     updateOrgTraceSettings,
 } from '../services/otlpTraceService.js';
 import { getCorrelatedTrace } from '../services/trace/traceCorrelation.js';
-import { authenticateSdkKey } from '../services/sdkService.js';
+import { authenticateSdkKey, workspaceOfApp } from '../services/sdkService.js';
 import { resolveWorkspace, requireWorkspaceRole } from '../middleware/workspaceRbac.js';
 
 const TRACE_ID_RE = /^[0-9a-f]{32}$/i;
@@ -50,14 +50,14 @@ export default function otlpTraceRoutes(pool, authenticate, sdkService) {
                 if (!app) {
                     return res.status(401).json({ error: 'invalid_sdk_key' });
                 }
-                // Extract org_id from app; assumes app record has org_id field
-                // If app doesn't have org_id, fall back to a lookup or default
-                if (app.org_id) {
-                    orgId = app.org_id;
-                } else {
-                    // Fallback: use first org associated with the app
-                    orgId = app.created_by ? 1 : null; // Simplified; improve if needed
-                }
+                // The app's own workspace: recorded when it was created, or
+                // for older apps the creator's only workspace or the default
+                // one (services/sdkService.ts workspaceOfApp). This used to be
+                // workspace 1 for every app, which let any user who created an
+                // SDK app write traces into workspace 1.
+                const ws = await workspaceOfApp(pool, app);
+                if (!ws.id) return res.status(ws.status).json({ error: ws.error });
+                orgId = ws.id;
             } else if (req.user) {
                 // Workspace authentication
                 if (!req.workspace) {

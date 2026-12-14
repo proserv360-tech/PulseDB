@@ -6,6 +6,8 @@ import express from 'express';
 import fs from 'fs/promises';
 import { constants as fsConstants } from 'fs';
 import path from 'path';
+import { CONFIG } from '../core/config.js';
+import { requireRole } from '../middleware/authenticate.js';
 
 const router = express.Router();
 
@@ -62,33 +64,41 @@ const readDirectoryRecursive = async (dirPath, basePath = dirPath, depth = 0, ma
     return files;
 };
 
+// Every path must resolve inside this folder. It comes from server config,
+// never from the request: a `repoRoot` in the body used to set it, and a root
+// the caller picks confines nothing. Tests point it at a temp folder.
+let repositoryRoot = CONFIG.REPOSITORY_PATH;
+export function __setRepositoryRootForTests(root) {
+    const previous = repositoryRoot;
+    repositoryRoot = root;
+    return () => { repositoryRoot = previous; };
+}
+
 /**
- * Validates that a path is safe and doesn't escape the repository root.
+ * Resolves a requested path inside the repository root.
+ * Relative paths are taken from the root; absolute paths must already be in it.
  * @param {string} requestedPath - The path to validate
- * @param {string} repoRoot - The repository root directory (optional)
- * @returns {string} The validated path
- * @throws {Error} If path traversal is detected or path is outside repo root
+ * @returns {string} The absolute, validated path
+ * @throws {Error} If the path is outside the repository root
  */
-const validatePath = (requestedPath, repoRoot = null) => {
-    const normalized = path.normalize(requestedPath);
-    if (normalized.includes('..')) {
-        throw new Error('Invalid path: directory traversal not allowed');
+export const validatePath = (requestedPath) => {
+    if (typeof requestedPath !== 'string' || requestedPath === '') {
+        throw new Error('Access denied: path is outside repository root');
+    }
+    const absoluteRepo = path.resolve(repositoryRoot);
+    const absoluteResolved = path.resolve(absoluteRepo, requestedPath);
+
+    // Ensure the resolved path is the root or below it
+    if (!absoluteResolved.startsWith(absoluteRepo + path.sep) && absoluteResolved !== absoluteRepo) {
+        throw new Error('Access denied: path is outside repository root');
     }
 
-    // If a repo root is specified, verify the resolved path stays within it
-    if (repoRoot) {
-        // Resolve to absolute paths for comparison
-        const absoluteRepo = path.resolve(repoRoot);
-        const absoluteResolved = path.resolve(normalized);
-
-        // Ensure the resolved path starts with the repo root
-        if (!absoluteResolved.startsWith(absoluteRepo + path.sep) && absoluteResolved !== absoluteRepo) {
-            throw new Error('Access denied: path is outside repository root');
-        }
-    }
-
-    return normalized;
+    return absoluteResolved;
 };
+
+// Changing files on the server is for platform admins only; reading stays
+// open to anyone with the 'repository' screen (gated in server.ts).
+const adminOnly = requireRole('admin', 'super_admin');
 
 const checkPathAccess = async (filePath) => {
     try {
@@ -105,13 +115,13 @@ const checkPathAccess = async (filePath) => {
 
 router.post('/read-directory', async (req, res) => {
     try {
-        const { path: dirPath, repoRoot } = req.body;
+        const { path: dirPath } = req.body;
 
         if (!dirPath) {
             return res.status(400).json({ error: 'Path is required', message: 'Please provide a directory path' });
         }
 
-        const validatedPath = validatePath(dirPath, repoRoot);
+        const validatedPath = validatePath(dirPath);
         const exists = await checkPathAccess(validatedPath);
 
         if (!exists) {
@@ -137,13 +147,13 @@ router.post('/read-directory', async (req, res) => {
 
 router.post('/read-file', async (req, res) => {
     try {
-        const { path: filePath, repoRoot } = req.body;
+        const { path: filePath } = req.body;
 
         if (!filePath) {
             return res.status(400).json({ error: 'Path is required', message: 'Please provide a file path' });
         }
 
-        const validatedPath = validatePath(filePath, repoRoot);
+        const validatedPath = validatePath(filePath);
         const exists = await checkPathAccess(validatedPath);
 
         if (!exists) {
@@ -175,9 +185,9 @@ router.post('/read-file', async (req, res) => {
     }
 });
 
-router.post('/write-file', async (req, res) => {
+router.post('/write-file', adminOnly, async (req, res) => {
     try {
-        const { path: filePath, content, repoRoot } = req.body;
+        const { path: filePath, content } = req.body;
 
         if (!filePath) {
             return res.status(400).json({ error: 'Path is required', message: 'Please provide a file path' });
@@ -186,7 +196,7 @@ router.post('/write-file', async (req, res) => {
             return res.status(400).json({ error: 'Content is required', message: 'Please provide file content' });
         }
 
-        const validatedPath = validatePath(filePath, repoRoot);
+        const validatedPath = validatePath(filePath);
         const dir = path.dirname(validatedPath);
         await fs.mkdir(dir, { recursive: true });
         await fs.writeFile(validatedPath, content, 'utf-8');
@@ -203,15 +213,15 @@ router.post('/write-file', async (req, res) => {
     }
 });
 
-router.post('/delete-file', async (req, res) => {
+router.post('/delete-file', adminOnly, async (req, res) => {
     try {
-        const { path: filePath, repoRoot } = req.body;
+        const { path: filePath } = req.body;
 
         if (!filePath) {
             return res.status(400).json({ error: 'Path is required', message: 'Please provide a file path' });
         }
 
-        const validatedPath = validatePath(filePath, repoRoot);
+        const validatedPath = validatePath(filePath);
         const exists = await checkPathAccess(validatedPath);
 
         if (!exists) {
@@ -230,15 +240,15 @@ router.post('/delete-file', async (req, res) => {
     }
 });
 
-router.post('/create-file', async (req, res) => {
+router.post('/create-file', adminOnly, async (req, res) => {
     try {
-        const { path: filePath, content = '', repoRoot } = req.body;
+        const { path: filePath, content = '' } = req.body;
 
         if (!filePath) {
             return res.status(400).json({ error: 'Path is required', message: 'Please provide a file path' });
         }
 
-        const validatedPath = validatePath(filePath, repoRoot);
+        const validatedPath = validatePath(filePath);
         const exists = await checkPathAccess(validatedPath);
 
         if (exists) {
@@ -262,13 +272,13 @@ router.post('/create-file', async (req, res) => {
 
 router.post('/git-status', async (req, res) => {
     try {
-        const { path: repoPath, repoRoot } = req.body;
+        const { path: repoPath } = req.body;
 
         if (!repoPath) {
             return res.status(400).json({ error: 'Path is required', message: 'Please provide a repository path' });
         }
 
-        const validatedPath = validatePath(repoPath, repoRoot);
+        const validatedPath = validatePath(repoPath);
         const gitPath = path.join(validatedPath, '.git');
         const isGitRepo = await checkPathAccess(gitPath);
 

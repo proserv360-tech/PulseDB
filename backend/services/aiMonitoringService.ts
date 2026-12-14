@@ -312,20 +312,47 @@ class RootCauseAnalyzer {
  */
 class RemediationEngine {
     /**
+     * Map a client-sent action onto the server's own catalog (the suggested
+     * actions of RootCauseAnalyzer). The client only names an action; its SQL
+     * and its `automated` flag always come from the catalog. A body carrying
+     * SQL the catalog does not have for that name is rejected, so a request
+     * can never run SQL of its own choosing.
+     * Returns { ok: true, action } or { ok: false, error }.
+     */
+    static resolveAction(action) {
+        if (!action || typeof action !== 'object' || typeof action.action !== 'string') {
+            return { ok: false, error: 'action.action is required' };
+        }
+        const candidates = new RootCauseAnalyzer().patterns
+            .flatMap((p) => p.suggestedActions)
+            .filter((a) => a.action === action.action);
+        if (candidates.length === 0) return { ok: false, error: 'Unknown remediation action' };
+        if (action.sql !== undefined && action.sql !== null) {
+            const match = candidates.find((a) => a.sql === action.sql);
+            if (!match) return { ok: false, error: 'Custom SQL is not accepted for remediation' };
+            return { ok: true, action: match };
+        }
+        return { ok: true, action: candidates[0] };
+    }
+
+    /**
      * Execute a remediation action
      */
-    static async executeAction(pool, action) {
+    static async executeAction(pool, requested) {
+        const resolved = RemediationEngine.resolveAction(requested);
+        if (!resolved.ok) return { status: 'rejected', message: resolved.error };
+        const action = resolved.action;
         try {
-            if (action.automated === false) {
+            if (!action.sql) {
+                return { status: 'info', message: `${action.action} - manual intervention required` };
+            }
+
+            if (action.automated !== true) {
                 return { status: 'requires_approval', message: `Manual action required: ${action.action}` };
             }
 
-            if (action.sql) {
-                const result = await pool.query(action.sql);
-                return { status: 'success', message: `Executed: ${action.action}`, result };
-            }
-
-            return { status: 'info', message: `${action.action} - manual intervention required` };
+            const result = await pool.query(action.sql);
+            return { status: 'success', message: `Executed: ${action.action}`, result };
         } catch (err) {
             log('ERROR', 'Failed to execute remediation', { action: action.action, error: err.message });
             return { status: 'error', message: err.message };

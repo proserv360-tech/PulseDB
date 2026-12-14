@@ -60,6 +60,7 @@ export default function pluginRoutes(pool, authenticate) {
                 if (err.status === 400) return res.status(400).json({
                     error: err.message, details: err.details,
                 });
+                if (err.status === 409) return res.status(409).json({ error: err.message });
                 next(err);
             }
         }
@@ -124,6 +125,7 @@ export default function pluginRoutes(pool, authenticate) {
                 if (!slug || !name || !definition) {
                     return res.status(400).json({ error: 'slug, name, definition required' });
                 }
+                // Only the workspace that first published a slug may update it.
                 const { rows } = await query(
                     `INSERT INTO pgmonitoringtool.shared_dashboards
                         (slug, name, description, tags, definition, published_by, workspace_id)
@@ -134,9 +136,11 @@ export default function pluginRoutes(pool, authenticate) {
                         tags = EXCLUDED.tags,
                         definition = EXCLUDED.definition,
                         updated_at = now()
+                      WHERE shared_dashboards.workspace_id = EXCLUDED.workspace_id
                      RETURNING slug, name`,
                     [slug, name, description, tags, definition, req.user?.id, req.workspace.id]
                 );
+                if (!rows[0]) return res.status(409).json({ error: 'slug owned by another publisher' });
                 res.status(201).json(rows[0]);
             } catch (err) { next(err); }
         }

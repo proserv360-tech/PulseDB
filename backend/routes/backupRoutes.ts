@@ -15,6 +15,22 @@ import { getRecoveryWindow, getRecoveryPlan, recordBaseBackup, recordWalSegment 
 export default function backupRoutes(pool, authenticate, resolveConn = null) {
     const router = Router();
 
+    // The PITR catalog is keyed by connection only, so every PITR route first
+    // checks that the connection is the caller's own (as POST /backups/schedules
+    // does). Sends the error response and returns false when it is not.
+    async function ownsConnection(req, res, connectionId) {
+        if (!resolveConn) {
+            res.status(503).json({ error: 'resolver_unavailable' });
+            return false;
+        }
+        const owned = await resolveConn(connectionId, req.user?.id).catch(() => null);
+        if (!owned) {
+            res.status(404).json({ error: 'connection not found' });
+            return false;
+        }
+        return true;
+    }
+
     router.get(
         '/backups/schedules',
         authenticate,
@@ -147,6 +163,7 @@ export default function backupRoutes(pool, authenticate, resolveConn = null) {
             try {
                 const connectionId = Number(req.query.connectionId);
                 if (!connectionId) return res.status(400).json({ error: 'connectionId required' });
+                if (!(await ownsConnection(req, res, connectionId))) return;
                 res.json(await getRecoveryWindow(connectionId));
             } catch (err) {
                 next(err);
@@ -166,6 +183,7 @@ export default function backupRoutes(pool, authenticate, resolveConn = null) {
                 const target = req.query.target;
                 if (!connectionId || !target)
                     return res.status(400).json({ error: 'connectionId and target required' });
+                if (!(await ownsConnection(req, res, connectionId))) return;
                 res.json(await getRecoveryPlan(connectionId, String(target)));
             } catch (err) {
                 next(err);
@@ -183,6 +201,7 @@ export default function backupRoutes(pool, authenticate, resolveConn = null) {
             try {
                 const { connectionId, backupTime, stopLsn, artifactUri, sizeBytes, status } = req.body || {};
                 if (!connectionId) return res.status(400).json({ error: 'connectionId required' });
+                if (!(await ownsConnection(req, res, connectionId))) return;
                 const row = await recordBaseBackup({
                     connectionId,
                     workspaceId: req.workspace.id,
@@ -209,6 +228,7 @@ export default function backupRoutes(pool, authenticate, resolveConn = null) {
                 const { connectionId, segment, startLsn, endLsn, startTime, endTime, sizeBytes } = req.body || {};
                 if (!connectionId || !segment)
                     return res.status(400).json({ error: 'connectionId and segment required' });
+                if (!(await ownsConnection(req, res, connectionId))) return;
                 const row = await recordWalSegment({
                     connectionId,
                     segment,

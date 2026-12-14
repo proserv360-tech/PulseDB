@@ -9,7 +9,7 @@
  * so engine-specific SQL stays in one place.
  */
 import { getAdapter } from './index.js';
-import { runAgentJob } from '../agentRelay.js';
+import { runAgentJob, sealConnection } from '../agentRelay.js';
 
 /**
  * @param connection a saved (or wizard) connection
@@ -33,8 +33,17 @@ export function createAgentRelayAdapter(connection, route = null) {
     const target = route ? `relay:${connection.host}/${inline.database}` : connection.agentTarget;
     // A registered target opens its own database; agent 1.2.3+ honours another
     // one chosen in the UI (the per-database screens' picker).
-    const extra = inline ? { connection: inline } : connection.database ? { database: connection.database } : {};
-    const job = (op, payload, timeoutMs) => runAgentJob({ appId, target, op, payload: { ...payload, ...extra }, timeoutMs });
+    // The inline login is sealed (password encrypted) once, on the first job,
+    // rather than paying the key derivation for every job.
+    let extra = null;
+    const job = (op, payload, timeoutMs) => {
+        extra ??= inline
+            ? { connection: sealConnection(inline) }
+            : connection.database
+              ? { database: connection.database }
+              : {};
+        return runAgentJob({ appId, target, op, payload: { ...payload, ...extra }, timeoutMs });
+    };
 
     adapter.viaAgent = true;
 

@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { THEME, useAdaptiveTheme } from '../../../utils/theme';
 import { fetchData, postData, deleteData } from '../../../utils/api';
+import { useAuth } from '../../../context/AuthContext';
+import { useDemo } from '../../../context/DemoContext';
 import {
     Bell, Plus, Trash2, Edit3, Save, X, AlertTriangle, Info, AlertCircle,
     ToggleLeft, ToggleRight, Mail, MessageSquare, Monitor, Activity, TrendingUp, Zap
@@ -393,7 +395,7 @@ const RuleForm = ({ rule, onSave, onCancel, saving, connections }) => {
 /* ═══════════════════════════════════════════════════════════════════════════
    RULE CARD
    ═══════════════════════════════════════════════════════════════════════════ */
-const RuleCard = ({ rule, onEdit, onDelete, deleting }) => {
+const RuleCard = ({ rule, onEdit, onDelete, deleting, canManage = true }) => {
     const isAnomaly = rule.rule_type === 'anomaly';
     return (
         <div className="are-card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '20px' }}>
@@ -440,14 +442,16 @@ const RuleCard = ({ rule, onEdit, onDelete, deleting }) => {
                 </div>
             </div>
 
-            <div style={{ display: 'flex', gap: '10px', flexDirection: 'column' as const }}>
-                <button onClick={() => onEdit(rule)} style={{ padding: '8px 14px', background: THEME.surfaceLight, color: THEME.textMain, border: `1px solid ${THEME.glassBorder}`, borderRadius: '10px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', fontWeight: 600 }}>
-                    <Edit3 size={13} />Edit
-                </button>
-                <button onClick={() => onDelete(rule.id)} disabled={deleting} style={{ padding: '8px 14px', background: `${THEME.danger}15`, color: THEME.danger, border: `1px solid ${THEME.danger}40`, borderRadius: '10px', cursor: deleting ? 'wait' : 'pointer', display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', fontWeight: 600 }}>
-                    <Trash2 size={13} />{deleting ? 'Deleting…' : 'Delete'}
-                </button>
-            </div>
+            {canManage && (
+                <div style={{ display: 'flex', gap: '10px', flexDirection: 'column' as const }}>
+                    <button onClick={() => onEdit(rule)} style={{ padding: '8px 14px', background: THEME.surfaceLight, color: THEME.textMain, border: `1px solid ${THEME.glassBorder}`, borderRadius: '10px', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', fontWeight: 600 }}>
+                        <Edit3 size={13} />Edit
+                    </button>
+                    <button onClick={() => onDelete(rule.id)} disabled={deleting} style={{ padding: '8px 14px', background: `${THEME.danger}15`, color: THEME.danger, border: `1px solid ${THEME.danger}40`, borderRadius: '10px', cursor: deleting ? 'wait' : 'pointer', display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', fontWeight: 600 }}>
+                        <Trash2 size={13} />{deleting ? 'Deleting…' : 'Delete'}
+                    </button>
+                </div>
+            )}
         </div>
     );
 };
@@ -457,6 +461,12 @@ const RuleCard = ({ rule, onEdit, onDelete, deleting }) => {
    ═══════════════════════════════════════════════════════════════════════════ */
 export default function AlertRuleEditor() {
     useAdaptiveTheme();
+    // Alert rules are global settings: only admins may change them (the API
+    // answers 403 to anyone else), so everyone else sees them read-only.
+    const { currentUser: authUser } = useAuth();
+    const { isDemo, demoUser } = useDemo();
+    const viewer = authUser || (isDemo ? demoUser : null);
+    const canManage = ['admin', 'super_admin'].includes(viewer?.role);
     const [rules, setRules] = useState<any[]>([]);
     const [connections, setConnections] = useState<any[]>([]);
     const [loading, setLoading] = useState(true);
@@ -542,11 +552,14 @@ export default function AlertRuleEditor() {
                         )}
                     </p>
                 </div>
-                {!showForm && (
+                {!showForm && canManage && (
                     <button onClick={() => { setEditingRule(null); setShowForm(true); }}
                         style={{ padding: '10px 18px', background: THEME.primary, color: THEME.void, border: 'none', borderRadius: '10px', fontSize: '13px', fontWeight: 600, cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px' }}>
                         <Plus size={15} />Add Rule
                     </button>
+                )}
+                {!canManage && (
+                    <span style={{ fontSize: '12px', color: THEME.textMuted }}>Read only: an admin manages alert rules</span>
                 )}
             </div>
 
@@ -575,7 +588,7 @@ export default function AlertRuleEditor() {
                     {!loading && filteredRules.length > 0 && (
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
                             {filteredRules.map(rule => (
-                                <RuleCard key={rule.id} rule={rule} onEdit={(r) => { setEditingRule(r); setShowForm(true); }} onDelete={handleDeleteRule} deleting={deleting === rule.id} />
+                                <RuleCard key={rule.id} rule={rule} onEdit={(r) => { setEditingRule(r); setShowForm(true); }} onDelete={handleDeleteRule} deleting={deleting === rule.id} canManage={canManage} />
                             ))}
                         </div>
                     )}
@@ -584,10 +597,12 @@ export default function AlertRuleEditor() {
                             <Bell size={40} color={THEME.textMuted} style={{ marginBottom: '12px', opacity: 0.4 }} />
                             <div style={{ fontSize: '14px', fontWeight: 600, color: THEME.textMain, marginBottom: '6px' }}>No {filter !== 'all' ? filter : ''} rules yet</div>
                             <div style={{ fontSize: '12px', color: THEME.textMuted, marginBottom: '16px' }}>Create a threshold rule or use anomaly detection to catch statistical deviations</div>
-                            <button onClick={() => { setEditingRule(null); setShowForm(true); }}
-                                style={{ padding: '10px 18px', background: THEME.primary, color: THEME.void, border: 'none', borderRadius: '10px', fontSize: '13px', fontWeight: 600, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
-                                <Plus size={15} />Create Rule
-                            </button>
+                            {canManage && (
+                                <button onClick={() => { setEditingRule(null); setShowForm(true); }}
+                                    style={{ padding: '10px 18px', background: THEME.primary, color: THEME.void, border: 'none', borderRadius: '10px', fontSize: '13px', fontWeight: 600, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: '8px' }}>
+                                    <Plus size={15} />Create Rule
+                                </button>
+                            )}
                         </div>
                     )}
                 </>

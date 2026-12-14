@@ -3,12 +3,20 @@
 // Recent alerts (WebSocket polling fallback) and alert rule CRUD.
 // Extracted from server.ts.
 
-import { pool } from '../../core/adminPool.js';
+import { pool as adminPool } from '../../core/adminPool.js';
 import { alerts } from '../../core/alerting.js';
-import { authenticate } from '../../core/auth.js';
+import { authenticate as defaultAuthenticate } from '../../core/auth.js';
+import { requireRole } from '../../middleware/authenticate.js';
 import { log } from '../../services/logger.js';
 
-export default function registerAlertRoutes(app) {
+export default function registerAlertRoutes(app, deps = {}) {
+    // Tests pass a stub pool and authenticate; the server passes nothing.
+    const pool = deps.pool || adminPool;
+    const authenticate = deps.authenticate || defaultAuthenticate;
+    // Alert rules here are global config: every user sees and is alerted by
+    // them. Changing them is for platform admins.
+    const adminOnly = requireRole('admin', 'super_admin');
+
     // ─────────────────────────────────────────────────────────────────────────────
     // ALERTS RECENT (HTTP polling fallback for WebSocket)
     // ─────────────────────────────────────────────────────────────────────────────
@@ -47,13 +55,21 @@ export default function registerAlertRoutes(app) {
     };
     const hasChannel = (channels, name) => Array.isArray(channels) && channels.includes(name);
 
+    // The global rules: the only ones this screen lists and the only ones its
+    // writes change. A workspace's expression rules (/api/alerts/dsl) belong to
+    // that workspace; listing them here showed rules the edits then could not
+    // find. to_jsonb reads workspace_id where the column exists: databases that
+    // never ran migration 0001 have no such column, and every rule there is global.
+    const GLOBAL_RULE = `(to_jsonb(r) ->> 'workspace_id') IS NULL`;
+
     app.get('/api/alerts/rules', authenticate, async (req, res) => {
         try {
             const { rows } = await pool.query(`
             SELECT id, name, description, metric, condition, threshold, severity,
                    enabled, cooldown_minutes, notify_email, notify_slack,
                    connection_id, created_at, updated_at
-            FROM pgmonitoringtool.alert_rules
+            FROM pgmonitoringtool.alert_rules r
+            WHERE ${GLOBAL_RULE}
             ORDER BY created_at DESC
         `);
             res.json(rows.map((r) => ({ ...r, channels: ruleChannels(r) })));
@@ -65,7 +81,7 @@ export default function registerAlertRoutes(app) {
         }
     });
 
-    app.post('/api/alerts/rules', authenticate, async (req, res) => {
+    app.post('/api/alerts/rules', authenticate, adminOnly, async (req, res) => {
         try {
             const { name, description, metric, condition, threshold, severity, enabled, channels } = req.body;
             if (!name || !metric || !condition || threshold === undefined || threshold === null) {
@@ -99,12 +115,12 @@ export default function registerAlertRoutes(app) {
         }
     });
 
-    app.post('/api/alerts/rules/:id', authenticate, async (req, res) => {
+    app.post('/api/alerts/rules/:id', authenticate, adminOnly, async (req, res) => {
         try {
             const { name, description, metric, condition, threshold, severity, enabled, channels } = req.body;
             const { rowCount } = await pool.query(
                 `
-            UPDATE pgmonitoringtool.alert_rules
+            UPDATE pgmonitoringtool.alert_rules r
             SET name         = COALESCE($1, name),
                 description  = COALESCE($2, description),
                 metric       = COALESCE($3, metric),
@@ -115,7 +131,8 @@ export default function registerAlertRoutes(app) {
                 notify_email = $8,
                 notify_slack = $9,
                 updated_at   = now()
-            WHERE id = $10
+            WHERE r.id = $10
+              AND ${GLOBAL_RULE}
         `,
                 [
                     name ?? null,
@@ -138,14 +155,17 @@ export default function registerAlertRoutes(app) {
         }
     });
 
-    app.delete('/api/alerts/rules/:id', authenticate, async (req, res) => {
+    app.delete('/api/alerts/rules/:id', authenticate, adminOnly, async (req, res) => {
         try {
             // Scoped to alert_rules. The previous version deleted from `alerts` by
             // id with no alert_type guard, so a rule id colliding with an event id
-            // would have deleted the event instead.
-            const { rowCount } = await pool.query(`DELETE FROM pgmonitoringtool.alert_rules WHERE id = $1`, [
-                req.params.id,
-            ]);
+            // would have deleted the event instead. Rules that belong to a
+            // workspace (the expression rules of /api/alerts/dsl) are left to
+            // that workspace, here and in the update above.
+            const { rowCount } = await pool.query(
+                `DELETE FROM pgmonitoringtool.alert_rules r WHERE r.id = $1 AND ${GLOBAL_RULE}`,
+                [req.params.id],
+            );
             if (rowCount === 0) return res.status(404).json({ error: 'Rule not found' });
             res.json({ success: true });
         } catch (e) {

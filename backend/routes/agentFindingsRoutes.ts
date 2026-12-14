@@ -6,9 +6,13 @@
  */
 import { Router } from 'express';
 import { runAgentSweep, listFindings, setFindingStatus } from '../services/agentLoopService.js';
+import { requireRole } from '../middleware/authenticate.js';
 
 export default function agentFindingsRoutes(pool: any, authenticate: any) {
     const router = Router();
+    // Findings are global (no owner or workspace), so changing their status or
+    // starting a sweep affects every operator: admins only. Reading stays open.
+    const adminOnly = requireRole('admin', 'super_admin');
 
     router.get('/agent/findings', authenticate, async (req: any, res: any) => {
         try {
@@ -23,7 +27,7 @@ export default function agentFindingsRoutes(pool: any, authenticate: any) {
         }
     });
 
-    router.post('/agent/findings/:id/status', authenticate, async (req: any, res: any) => {
+    router.post('/agent/findings/:id/status', authenticate, adminOnly, async (req: any, res: any) => {
         try {
             const updated = await setFindingStatus({
                 pool,
@@ -54,7 +58,7 @@ export default function agentFindingsRoutes(pool: any, authenticate: any) {
         }
     });
 
-    router.post('/agent/sweep', authenticate, async (_req: any, res: any) => {
+    router.post('/agent/sweep', authenticate, adminOnly, async (_req: any, res: any) => {
         try {
             res.json(await runAgentSweep({ pool }));
         } catch (e: any) {

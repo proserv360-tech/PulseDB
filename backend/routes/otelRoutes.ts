@@ -28,8 +28,10 @@ export default function otelRoutes(pool, authenticate, requireRole) {
 
     /* ── POST /api/otel/v1/metrics ────────────────────────────────────────────
        OTLP-compatible metrics ingestion endpoint.
-       Accepts JSON array of {name, value, timestamp, labels, resource}           */
-    router.post('/otel/v1/metrics', async (req, res) => {
+       Accepts JSON array of {name, value, timestamp, labels, resource}
+       Authenticated: collectors send an API key (X-API-Key, write scope).
+       It used to take writes from anyone.                                       */
+    router.post('/otel/v1/metrics', authenticate, async (req, res) => {
         try {
             const { resourceMetrics } = req.body;
 

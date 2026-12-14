@@ -2,20 +2,23 @@
 
 // Extracted from server.ts.
 
-import { authenticate } from '../../core/auth.js';
-import { reqPool } from '../../core/connectionPools.js';
+import { authenticate as defaultAuthenticate } from '../../core/auth.js';
+import { reqPool as defaultReqPool } from '../../core/connectionPools.js';
 import { runReadOnly, validateExplainQuery } from '../../core/sqlGuard.js';
 import { log } from '../../services/logger.js';
+import { createPlanBaselineStore } from '../../services/planBaselineStore.js';
 
-export default function registerPlanRegressionRoutes(app) {
+export default function registerPlanRegressionRoutes(app, deps = {}) {
+    // Tests pass stubs; the server passes nothing.
+    const authenticate = deps.authenticate || defaultAuthenticate;
+    const reqPool = deps.reqPool || defaultReqPool;
     // ─────────────────────────────────────────────────────────────────────────────
     // QUERY PLAN REGRESSION
     // ─────────────────────────────────────────────────────────────────────────────
-    const planBaselines = new Map();
-    if (process.env.VERCEL !== '1')
-        setInterval(() => {
-            if (planBaselines.size > 500) planBaselines.clear();
-        }, 600_000);
+    // Baselines are scoped to the caller and the connection (req.query.connectionId,
+    // which the frontend sends on every request), so users never see, compare
+    // against or delete each other's plans. The store caps its own size.
+    const planBaselines = createPlanBaselineStore(500);
 
     app.post('/api/regression/capture', authenticate, async (req, res) => {
         try {
@@ -31,7 +34,13 @@ export default function registerPlanRegressionRoutes(app) {
                 const cost = plan['Plan']['Total Cost'];
                 const fingerprint = Buffer.from(query.trim().toLowerCase()).toString('base64').slice(0, 32);
                 const safeLabel = typeof label === 'string' ? label.slice(0, 120) : query.slice(0, 60);
-                planBaselines.set(fingerprint, { plan, cost, ts: new Date().toISOString(), query, label: safeLabel });
+                planBaselines.set(req.user?.id, req.query.connectionId, fingerprint, {
+                    plan,
+                    cost,
+                    ts: new Date().toISOString(),
+                    query,
+                    label: safeLabel,
+                });
                 res.json({ fingerprint, cost, plan, message: 'Baseline captured' });
             }
         } catch (e) {
@@ -47,7 +56,7 @@ export default function registerPlanRegressionRoutes(app) {
             const validationError = validateExplainQuery(query);
             if (validationError) return res.status(400).json({ error: validationError });
             const fingerprint = Buffer.from(query.trim().toLowerCase()).toString('base64').slice(0, 32);
-            const baseline = planBaselines.get(fingerprint);
+            const baseline = planBaselines.get(req.user?.id, req.query.connectionId, fingerprint);
 
             const dbPool = await reqPool(req);
             // EXPLAIN in a read-only transaction with a timeout, on one connection.
@@ -78,8 +87,8 @@ export default function registerPlanRegressionRoutes(app) {
     });
 
     app.get('/api/regression/baselines', authenticate, (req, res) => {
-        const list = Array.from(planBaselines.entries()).map(([fp, b]) => ({
-            fingerprint: fp,
+        const list = planBaselines.list(req.user?.id, req.query.connectionId).map((b) => ({
+            fingerprint: b.fingerprint,
             label: b.label,
             cost: b.cost,
             ts: b.ts,
@@ -89,7 +98,7 @@ export default function registerPlanRegressionRoutes(app) {
     });
 
     app.delete('/api/regression/baselines/:fp', authenticate, (req, res) => {
-        planBaselines.delete(req.params.fp);
+        planBaselines.delete(req.user?.id, req.query.connectionId, req.params.fp);
         res.json({ success: true });
     });
 }

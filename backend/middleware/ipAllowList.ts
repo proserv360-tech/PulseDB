@@ -11,12 +11,22 @@
  * Returns 403 with a stable error code when the client IP does not
  * match. Supports IPv4 and IPv6 CIDRs. Accepts req.ip (Express sets
  * this when `trust proxy` is configured) or socket.remoteAddress.
+ *
+ * Two gates. ipAllowListMiddleware() runs before any route, when the caller
+ * is not known yet, so it can only check a workspace the request names.
+ * ipAllowListAfterAuth() runs inside `authenticate` (core/auth.ts) and
+ * checks the workspace the request will act in, named or not.
  */
 
 import { query } from '../db.js';
 
 const cache = new Map(); // workspaceId -> { cidrs: [...], ts }
 const CACHE_MS = 30_000;
+const members = new Map(); // userId -> { ids: [workspace ids, oldest first], ts }
+const MEMBERS_MAX = 10_000;
+// Set while the workspace tables are missing (42P01), so a deployment without
+// them does not run a failing query on every request.
+let tablesMissingUntil = 0;
 
 // Paths that intentionally bypass the allow-list (auth, metadata, SCIM).
 // SCIM has its own bearer token; authentication endpoints must remain
@@ -30,42 +40,127 @@ const BYPASS = [
     /^\/api\/v1\/saml\/.+\/(metadata|acs|login)\b/,
 ];
 
-function resolveWorkspaceId(req: any) {
-    const header = req.headers['x-workspace-id'];
-    const q = req.query?.workspace;
-    const n = Number(header || q || req.user?.defaultWorkspaceId || 0);
+// The full path: mounted at /api, req.path has the /api prefix stripped and
+// the patterns above never matched.
+const bypassed = (req: any) => {
+    const path = String(req.originalUrl || req.url || '').split('?')[0];
+    return BYPASS.some((rx) => rx.test(path));
+};
+
+/** A workspace the request names (x-workspace-id or ?workspace=), or 0. */
+function namedWorkspaceId(req: any) {
+    const n = Number(req.headers['x-workspace-id'] || req.query?.workspace || 0);
     return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function resolveWorkspaceId(req: any) {
+    const n = namedWorkspaceId(req) || Number(req.user?.defaultWorkspaceId || 0);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/** Sends the 403 unless the client's address is in `cidrs` (no rules: open). */
+function allowed(req: any, res: any, wsId: number, cidrs: string[]) {
+    if (cidrs.length === 0) return true;
+    const ip = (req.ip || req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
+    if (!ip) {
+        res.status(403).json({ error: 'ip_allowlist_no_address' });
+        return false;
+    }
+    if (cidrs.some((c) => ipInCidr(ip, c))) return true;
+    res.status(403).json({ error: 'ip_not_allowed', ip, workspace: wsId });
+    return false;
+}
+
+/**
+ * No workspace tables (a single-tenant install; 42P01), or an older shape of
+ * them without a column used here (42703): no allow-lists either, as
+ * resolveWorkspace falls back too. This gate runs inside `authenticate`, so a
+ * schema it does not know must never fail every request. Remembered for a
+ * while, so such a deployment does not run a failing query on every request.
+ */
+function tablesMissing(err: any) {
+    if (err?.code !== '42P01' && err?.code !== '42703') return false;
+    tablesMissingUntil = Date.now() + CACHE_MS;
+    return true;
 }
 
 export function ipAllowListMiddleware() {
     return async function ipAllowList(req: any, res: any, next: any) {
         try {
-            if (BYPASS.some((rx) => rx.test(req.path))) return next();
+            if (bypassed(req)) return next();
 
             const wsId = resolveWorkspaceId(req);
-            if (!wsId) return next(); // nothing to check yet — resolveWorkspace will 401/403 later
+            if (!wsId) return next(); // nothing named — ipAllowListAfterAuth checks once the caller is known
 
-            const cidrs = await getCidrs(wsId);
-            if (cidrs.length === 0) return next(); // no rules → open
-
-            const ip = (req.ip || req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
-            if (!ip) return res.status(403).json({ error: 'ip_allowlist_no_address' });
-
-            for (const c of cidrs) {
-                if (ipInCidr(ip, c)) return next();
-            }
-            return res.status(403).json({
-                error: 'ip_not_allowed',
-                ip,
-                workspace: wsId,
-            });
+            if (allowed(req, res, wsId, await getCidrs(wsId))) next();
         } catch (err) {
+            if (tablesMissing(err)) return next();
             next(err);
         }
     };
 }
 
+/**
+ * The allow-list once the caller is authenticated (core/auth.ts runs this
+ * inside `authenticate`, so every authenticated route gets it). The gate above
+ * only sees a workspace the request names, and the frontend names one on two
+ * screens: everything else skipped the allow-list while resolveWorkspace went
+ * on to serve the caller's default or first workspace from any address.
+ *
+ * The workspace is the one resolveWorkspace would act in: a named workspace
+ * the caller belongs to (any existing one for a platform admin), otherwise the
+ * caller's default or first membership. Naming a workspace the caller does not
+ * belong to does not skip the check of their own.
+ */
+export function ipAllowListAfterAuth() {
+    return async function ipAllowListForUser(req: any, res: any, next: any) {
+        try {
+            if (!req.user?.id || bypassed(req)) return next();
+            for (const wsId of await workspacesToCheck(req)) {
+                if (!allowed(req, res, wsId, await getCidrs(wsId))) return;
+            }
+            next();
+        } catch (err) {
+            if (tablesMissing(err)) return next();
+            next(err);
+        }
+    };
+}
+
+async function workspacesToCheck(req: any) {
+    if (Date.now() < tablesMissingUntil) return [];
+    const named = namedWorkspaceId(req);
+    const ids = await membershipsOf(req.user.id);
+    // Mirrors resolveWorkspace's platform-admin rule.
+    const platformAdmin = req.user.role === 'superadmin' || req.user.role === 'admin';
+    const out = new Set<number>();
+    if (named) out.add(named);
+    if (!named || !(platformAdmin || ids.includes(named))) {
+        const fallback = Number(req.user.defaultWorkspaceId) || ids[0];
+        if (fallback) out.add(fallback);
+    }
+    return [...out];
+}
+
+/** The caller's workspace ids, oldest membership first. Cached like the rules. */
+async function membershipsOf(userId: any) {
+    const hit = members.get(userId);
+    if (hit && Date.now() - hit.ts < CACHE_MS) return hit.ids;
+    const { rows } = await query(
+        `SELECT workspace_id
+           FROM pgmonitoringtool.workspace_members
+          WHERE user_id = $1
+          ORDER BY created_at ASC`,
+        [userId],
+    );
+    const ids = rows.map((r: any) => Number(r.workspace_id));
+    if (members.size >= MEMBERS_MAX) members.delete(members.keys().next().value);
+    members.set(userId, { ids, ts: Date.now() });
+    return ids;
+}
+
 async function getCidrs(wsId: any) {
+    if (Date.now() < tablesMissingUntil) return [];
     const hit = cache.get(wsId);
     if (hit && Date.now() - hit.ts < CACHE_MS) return hit.cidrs;
     const { rows } = await query(`SELECT cidr FROM pgmonitoringtool.ip_allowlist WHERE workspace_id = $1`, [wsId]);
@@ -77,11 +172,15 @@ async function getCidrs(wsId: any) {
 /**
  * LOW-10 fix: admins can force-expire the cache when rules change so the
  * 30s window does not leak access after a revoke. Call from governance
- * routes whenever a rule is added or removed.
+ * routes whenever a rule is added or removed. With no argument, the
+ * membership cache is cleared too.
  */
-export function invalidateIpAllowListCache(wsId: any) {
-    if (wsId === undefined) cache.clear();
-    else cache.delete(Number(wsId));
+export function invalidateIpAllowListCache(wsId?: any) {
+    if (wsId === undefined) {
+        cache.clear();
+        members.clear();
+        tablesMissingUntil = 0;
+    } else cache.delete(Number(wsId));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

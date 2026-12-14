@@ -4,10 +4,11 @@
 // Extracted from server.ts.
 
 import { Pool } from 'pg';
-import { findAgentRoute } from '../services/agentRelay.js';
+import { agentOfflineError, findAgentRoute, needsAgent } from '../services/agentRelay.js';
 import { createAgentRelayAdapter } from '../services/dbAdapters/agentRelayAdapter.js';
 import { getAdapter as getDbAdapter } from '../services/dbAdapters/index.js';
 import { log } from '../services/logger.js';
+import { hostRefusal } from '../services/ssrfGuard.js';
 import { getTunnelPort, openTunnel } from '../services/sshTunnel.js';
 import { getUserActiveConnectionId, getUserActiveDatabaseId } from './activeSelection.js';
 import { buildSslOption, STATEMENT_TIMEOUT_MS } from './adminPool.js';
@@ -567,9 +568,34 @@ async function execQuery(poolOrResult, sql, params) {
     return result;
 }
 
+/**
+ * Throws (code HOST_NOT_ALLOWED) when the server may not dial `host`: cloud
+ * metadata always, private addresses on the cloud deployment (services/
+ * ssrfGuard.ts). Runs at every dial, not only when the connection was saved: a
+ * name can resolve to another address later, and a saved host may predate the
+ * checks. SQL Server's HOST\INSTANCE is judged by HOST.
+ */
+export async function assertDialAllowed(host) {
+    const h = String(host || '')
+        .trim()
+        .split('\\')[0];
+    if (!h) return;
+    const refusal = await hostRefusal(h);
+    if (!refusal) return;
+    const message =
+        refusal === 'metadata'
+            ? 'Connections to cloud metadata endpoints are not allowed'
+            : `This PulseDB server cannot connect to private or local addresses (${h}).`;
+    throw Object.assign(new Error(message), { code: 'HOST_NOT_ALLOWED' });
+}
+
 export async function resolvePoolConfig(c) {
     let host = c.host;
     let port = c.port;
+
+    // Behind an SSH tunnel the server dials the SSH host; the database host is
+    // reached from there.
+    await assertDialAllowed(c.sshEnabled && c.sshHost ? c.sshHost : c.host);
 
     if (c.sshEnabled && c.sshHost) {
         let localPort = getTunnelPort(c.id);
@@ -611,6 +637,9 @@ export async function openAdapter(connection, options = {}) {
     if (!connection.sshEnabled) {
         const route = await findAgentRoute({ dbType: connection.dbType, host: connection.host, userId: connection.userId });
         if (route) return createAgentRelayAdapter(connection, route);
+        // No agent online: say so instead of dialing the private host from the
+        // server (a confusing ENOTFOUND at best).
+        if (needsAgent(connection)) throw agentOfflineError(connection.host);
     }
     const cfg = await resolvePoolConfig(connection);
     const adapter = getDbAdapter(connection.dbType, {

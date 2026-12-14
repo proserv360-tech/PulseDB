@@ -5,6 +5,7 @@
 
 import jwt from 'jsonwebtoken';
 import { buildAuthenticate, buildEnforcePasswordChange } from '../middleware/authenticate.js';
+import { ipAllowListAfterAuth } from '../middleware/ipAllowList.js';
 import { writeAudit } from '../services/auditService.js';
 import { log } from '../services/logger.js';
 import { createSession, recordLogin } from '../services/sessionService.js';
@@ -13,16 +14,23 @@ import { pool } from './adminPool.js';
 import { CONFIG } from './config.js';
 
 // Build the raw JWT/API-key authenticator, then wrap it so every protected
-// route also enforces the "must change password" flag. We expose the wrapped
-// version under the name `authenticate` — every existing `app.get(...,
-// authenticate, ...)` in this file picks up the password gate for free.
+// route also enforces the workspace IP allow-list and the "must change
+// password" flag. We expose the wrapped version under the name `authenticate` —
+// every existing `app.get(..., authenticate, ...)` picks up both gates for free.
+// The allow-list runs here, once the caller is known, because the /api-wide
+// gate in routes/index.ts runs before authentication and only sees a
+// workspace the request names (see middleware/ipAllowList.ts).
 const _rawAuthenticate = buildAuthenticate(pool, CONFIG);
+const _ipAllowList = ipAllowListAfterAuth();
 const _enforcePwChange = pool ? buildEnforcePasswordChange(pool) : (_req, _res, next) => next();
 export const authenticate = function authenticate(req, res, next) {
     _rawAuthenticate(req, res, (err) => {
         if (err) return next(err);
         if (res.headersSent) return; // 401/403 already sent
-        _enforcePwChange(req, res, next);
+        _ipAllowList(req, res, (err2) => {
+            if (err2) return next(err2);
+            _enforcePwChange(req, res, next);
+        });
     });
 };
 

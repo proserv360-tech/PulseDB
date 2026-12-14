@@ -30,6 +30,24 @@ import {
 export default function incidentRoutes(pool, authenticate, verifySlackSignature, log = () => {}) {
     const router = Router();
 
+    // An incident on a connection belongs to that connection's owner
+    // (connections are private); admins see and act on all. Incidents with no
+    // connection, or whose connection was deleted, are everyone's. One rule,
+    // services/incidentService.ts visibleToSql, for the list, the detail and
+    // every change, so the Incidents tab only lists what its buttons can act
+    // on. The user id to scope to, or null for no scope.
+    const visibleTo = (req) => (['admin', 'super_admin'].includes(req.user?.role) ? null : (req.user?.id ?? -1));
+
+    // Before changing an incident over HTTP. Sends 404 (the same answer as for
+    // an incident that does not exist, so ids cannot be probed) and returns
+    // false when the caller may not see it. The Slack path does not come
+    // through here: see /slack/interactions below.
+    async function mayChangeIncident(req, res) {
+        if (await getIncident(pool, req.params.id, { visibleTo: visibleTo(req) })) return true;
+        res.status(404).json({ error: 'Incident not found' });
+        return false;
+    }
+
     /* ── Read ────────────────────────────────────────────────────────────── */
 
     router.get('/incidents', authenticate, async (req, res, next) => {
@@ -40,13 +58,14 @@ export default function incidentRoutes(pool, authenticate, verifySlackSignature,
                 priority: req.query.priority,
                 owner: req.query.owner,
                 overdueOnly: req.query.overdue === 'true',
+                visibleTo: visibleTo(req),
             }));
         } catch (err) { next(err); }
     });
 
     router.get('/incidents/:id', authenticate, async (req, res, next) => {
         try {
-            const incident = await getIncident(pool, req.params.id);
+            const incident = await getIncident(pool, req.params.id, { visibleTo: visibleTo(req) });
             if (!incident) return res.status(404).json({ error: 'Incident not found' });
             res.json(incident);
         } catch (err) { next(err); }
@@ -54,6 +73,9 @@ export default function incidentRoutes(pool, authenticate, verifySlackSignature,
 
     router.get('/incidents/:id/audit', authenticate, async (req, res, next) => {
         try {
+            if (!(await getIncident(pool, req.params.id, { visibleTo: visibleTo(req) }))) {
+                return res.status(404).json({ error: 'Incident not found' });
+            }
             res.json(await getAuditTrail(pool, req.params.id, req.query.limit));
         } catch (err) { next(err); }
     });
@@ -64,6 +86,7 @@ export default function incidentRoutes(pool, authenticate, verifySlackSignature,
         try {
             const actor = req.user?.username || req.user?.email;
             if (!actor) return res.status(401).json({ error: 'No authenticated user' });
+            if (!(await mayChangeIncident(req, res))) return;
 
             const result = await acknowledgeIncident(pool, req.params.id, actor, { via: 'ui' });
             if (!result) return res.status(404).json({ error: 'Incident not found' });
@@ -87,6 +110,7 @@ export default function incidentRoutes(pool, authenticate, verifySlackSignature,
             if (!Object.values(INCIDENT_STATUS).includes(status)) {
                 return res.status(400).json({ error: `status must be one of ${Object.values(INCIDENT_STATUS).join(', ')}` });
             }
+            if (!(await mayChangeIncident(req, res))) return;
             const updated = await transitionIncident(pool, req.params.id, status, {
                 actor: req.user?.username || 'unknown',
                 note: req.body?.note ?? null,
@@ -102,6 +126,7 @@ export default function incidentRoutes(pool, authenticate, verifySlackSignature,
             if (!Object.values(FIX_STATUS).includes(fixStatus)) {
                 return res.status(400).json({ error: `fixStatus must be one of ${Object.values(FIX_STATUS).join(', ')}` });
             }
+            if (!(await mayChangeIncident(req, res))) return;
             const updated = await setFixStatus(pool, req.params.id, fixStatus, {
                 actor: req.user?.username || 'unknown', note, sqlRun,
             });
@@ -182,6 +207,12 @@ export default function incidentRoutes(pool, authenticate, verifySlackSignature,
 
         // The actor is whoever Slack says clicked. Never a value from the body:
         // action `value` carries the incident id, and nothing else is trusted.
+        //
+        // No connection-owner check here, unlike the HTTP routes: the clicker is
+        // a Slack user, not a PulseDB user, and the button sits on a message an
+        // admin chose to route to that channel. Everyone in it has already been
+        // shown the incident; the channel is its audience. The signed Slack
+        // identity goes into the audit trail.
         const actor = payload.user?.username || payload.user?.name || payload.user?.id;
         const action = payload.actions?.[0];
         if (!actor || !action) return res.status(200).end();

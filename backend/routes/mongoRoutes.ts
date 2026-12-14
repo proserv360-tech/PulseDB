@@ -1,8 +1,22 @@
 // @ts-nocheck — legacy JS migrated 2026-06-10; remove after typing this module (see docs/TS_MIGRATION.md)
 import { Router } from 'express';
+import { requireRole } from '../middleware/authenticate.js';
+
+const ADMIN_ROLES = ['admin', 'super_admin'];
+
+// Aggregation stages that write: $out replaces a collection, $merge writes into one.
+function pipelineWrites(pipeline) {
+    return (
+        Array.isArray(pipeline) &&
+        pipeline.some((stage) => stage && typeof stage === 'object' && ('$out' in stage || '$merge' in stage))
+    );
+}
 
 export default function mongoRoutes(pool, authenticate, getMongoClient, CONNECTIONS) {
     const router = Router();
+    // Writing to the monitored database is admin-only, the same gate as the SQL
+    // console (/api/query) and /api/engine-console.
+    const adminOnly = requireRole(...ADMIN_ROLES);
 
     /**
      * OVERVIEW TAB
@@ -824,7 +838,7 @@ export default function mongoRoutes(pool, authenticate, getMongoClient, CONNECTI
         }
     });
 
-    router.post('/api/mongodb/insert', authenticate, async (req, res) => {
+    router.post('/api/mongodb/insert', authenticate, adminOnly, async (req, res) => {
         try {
             const { collection, document } = req.body;
             const { client, db } = await getMongoClient(req.query.connectionId || null, req.user?.id);
@@ -840,7 +854,7 @@ export default function mongoRoutes(pool, authenticate, getMongoClient, CONNECTI
         }
     });
 
-    router.post('/api/mongodb/update', authenticate, async (req, res) => {
+    router.post('/api/mongodb/update', authenticate, adminOnly, async (req, res) => {
         try {
             const { collection, filter = {}, update = {} } = req.body;
             const { client, db } = await getMongoClient(req.query.connectionId || null, req.user?.id);
@@ -857,7 +871,7 @@ export default function mongoRoutes(pool, authenticate, getMongoClient, CONNECTI
         }
     });
 
-    router.post('/api/mongodb/delete', authenticate, async (req, res) => {
+    router.post('/api/mongodb/delete', authenticate, adminOnly, async (req, res) => {
         try {
             const { collection, filter = {} } = req.body;
             const { client, db } = await getMongoClient(req.query.connectionId || null, req.user?.id);
@@ -876,6 +890,10 @@ export default function mongoRoutes(pool, authenticate, getMongoClient, CONNECTI
     router.post('/api/mongodb/aggregate', authenticate, async (req, res) => {
         try {
             const { collection, pipeline = [] } = req.body;
+            // Reading is open to everyone; a pipeline that writes is not.
+            if (pipelineWrites(pipeline) && !ADMIN_ROLES.includes(req.user?.role)) {
+                return res.status(403).json({ error: '$out and $merge stages require an admin role' });
+            }
             const { client, db } = await getMongoClient(req.query.connectionId || null, req.user?.id);
 
             const results = await db.collection(collection)
@@ -907,7 +925,7 @@ export default function mongoRoutes(pool, authenticate, getMongoClient, CONNECTI
         }
     });
 
-    router.post('/api/mongodb/import', authenticate, async (req, res) => {
+    router.post('/api/mongodb/import', authenticate, adminOnly, async (req, res) => {
         try {
             const { collection, documents = [] } = req.body;
             const { client, db } = await getMongoClient(req.query.connectionId || null, req.user?.id);

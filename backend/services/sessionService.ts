@@ -345,19 +345,25 @@ export async function listApiKeys(
     return rows.map(toClientKey);
 }
 
-/** Revoke an API key. Returns true if it was active. */
+/**
+ * Revoke an API key. Returns true if it was active.
+ * With `ownerId`, only a key belonging to that user matches (pass null for
+ * admins, who may revoke anyone's key).
+ */
 export async function revokeApiKey(
     pool: Queryable,
     keyId: number | string,
     revokedBy: number | string | null = null,
+    ownerId: number | string | null = null,
 ): Promise<boolean> {
     const { rowCount } = await pool.query(
         `UPDATE ${S}.user_api_keys
          SET status     = 'revoked',
              revoked_at = NOW(),
              revoked_by = $2
-         WHERE id = $1 AND status = 'active'`,
-        [keyId, revokedBy],
+         WHERE id = $1 AND status = 'active'
+           AND ($3::int IS NULL OR user_id = $3::int)`,
+        [keyId, revokedBy, ownerId],
     );
     return (rowCount ?? 0) > 0;
 }

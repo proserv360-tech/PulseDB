@@ -13,6 +13,7 @@ import { startBackgroundJobs } from './core/backgroundJobs.js';
 import { CONFIG, IS_PROD } from './core/config.js';
 import { connectionPools, mongoClients } from './core/connectionPools.js';
 import { getConnections, initConnections } from './core/connectionStore.js';
+import { resolveTrustProxy } from './core/trustProxy.js';
 import { attachWebSocket } from './core/websocket.js';
 import { requireScreen } from './middleware/authenticate.js';
 import { registerErrorHandlers } from './middleware/errorHandlers.js';
@@ -70,6 +71,9 @@ initSentry();
 // EXPRESS APP
 // ─────────────────────────────────────────────────────────────────────────────
 const app = express();
+// Where req.ip comes from (rate limits, IP allow-list, session and audit
+// records). TRUST_PROXY when set, 1 on Vercel, otherwise the socket address.
+app.set('trust proxy', resolveTrustProxy());
 // On Vercel serverless, Express is invoked directly — no need for an HTTP server.
 // Only create the raw server for local/Docker/Railway where we need WebSocket + listen().
 const server = process.env.VERCEL !== '1' ? http.createServer(app) : null;
@@ -83,7 +87,7 @@ app.use(
         },
         credentials: true,
         methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-        allowedHeaders: ['Content-Type', 'Authorization', 'X-API-Key', 'X-Org-Id'],
+        allowedHeaders: ['Content-Type', 'Authorization', 'X-API-Key', 'X-Org-Id', 'X-CSRF-Token'],
         exposedHeaders: ['X-Cache', 'X-Request-Id'],
     }),
 );
@@ -124,6 +128,18 @@ app.use(['/api/slack/commands', '/api/slack/events'], express.raw({ type: '*/*',
 // PulseDB Agent job results carry query rows; the agent caps them below this
 // (Vercel's request body limit is 4.5 MB). Parsed here, the global parser skips them.
 app.use(['/api/agent/jobs', '/api/v1/agent/jobs'], express.json({ limit: '4mb' }));
+// GitHub signs the exact request bytes, so keep them for the HMAC check in
+// routes/observabilityIngestRoutes.ts. Once the global parser below has run,
+// the route's own raw-body capture never gets the chance.
+app.use(
+    '/api/v1/github/webhook',
+    express.json({
+        limit: '256kb',
+        verify: (req, _res, buf) => {
+            req.rawBody = buf;
+        },
+    }),
+);
 app.use(express.json({ limit: '100kb' }));
 app.use(express.text({ limit: '100kb' }));
 app.use(rateLimiter);

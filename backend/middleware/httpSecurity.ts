@@ -20,15 +20,28 @@ export const rateLimiter = buildRateLimiter({
 });
 
 // strictRateLimiter is a factory used by sensitive endpoints (login,
-// password reset). It keys on ip+path so a brute-force attempt against
+// password reset). It keys on ip+endpoint so a brute-force attempt against
 // /login doesn't share a budget with /forgot-password.
 export function strictRateLimiter(windowMs = 60_000, maxReqs = 10) {
     return buildRateLimiter({
         windowMs,
         maxRequests: maxReqs,
-        keyFn: (req) => `${req.ip || 'unknown'}:${req.path}`,
+        keyFn: (req) => `${req.ip || 'unknown'}:${endpointKey(req)}`,
         prefix: 'pulsedb:rl:strict',
     });
+}
+
+/**
+ * The endpoint a request reached: the path its route was declared with, not
+ * the request's spelling of it. Express matches routes case-insensitively and
+ * ignores a trailing slash, so /api/auth/LOGIN and /api/auth/login/ reach the
+ * login handler too; keyed on req.path, each spelling got a fresh budget.
+ * Outside a route, the request path lower-cased without the trailing slash.
+ */
+export function endpointKey(req) {
+    const declared = req.route?.path;
+    if (typeof declared === 'string') return `${req.baseUrl || ''}${declared}`;
+    return `${req.baseUrl || ''}${req.path || ''}`.toLowerCase().replace(/\/+$/, '') || '/';
 }
 
 export function securityHeaders(_req, res, next) {
@@ -97,7 +110,7 @@ export function trimMapToCap(map, cap) {
 
 // Cleanup stale CSRF tokens every 10 minutes
 if (process.env.VERCEL !== '1') {
-    setInterval(
+    const sweep = setInterval(
         () => {
             const now = Date.now();
             for (const [token, metadata] of csrfTokens) {
@@ -108,6 +121,8 @@ if (process.env.VERCEL !== '1') {
         },
         10 * 60 * 1000,
     );
+    // Housekeeping only: must not keep a process (a script, a test) alive.
+    sweep.unref?.();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

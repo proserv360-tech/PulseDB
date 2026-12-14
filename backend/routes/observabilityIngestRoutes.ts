@@ -52,7 +52,9 @@ function ingestGuard(authenticate) {
 
 export default function observabilityIngestRoutes(pool, authenticate) {
     const router = express.Router();
-    router.use(express.json({ limit: ROUTER_JSON_LIMIT }));
+    // Keeps the raw bytes too: the GitHub webhook signs the exact body. (In the
+    // server, server.ts parses that path first with the same capture.)
+    router.use(express.json({ limit: ROUTER_JSON_LIMIT, verify: captureRawBody }));
 
     // ── OTLP Logs ────────────────────────────────────────────────────────────
     router.post('/otlp/v1/logs', ingestGuard(authenticate), async (req, res) => {
@@ -167,6 +169,10 @@ export default function observabilityIngestRoutes(pool, authenticate) {
     router.post('/api/v1/github/webhook',
         express.json({ verify: captureRawBody, limit: ROUTER_JSON_LIMIT }),
         async (req, res) => {
+            // Fail closed: with no secret configured, anyone could post deploy markers.
+            if (!process.env.GITHUB_WEBHOOK_SECRET) {
+                return res.status(503).json({ error: 'webhook secret not configured' });
+            }
             if (!verifyGithubSignature(req)) {
                 return res.status(401).json({ error: 'Invalid GitHub signature' });
             }
@@ -192,8 +198,12 @@ export default function observabilityIngestRoutes(pool, authenticate) {
     router.post('/api/v1/gitlab/webhook',
         express.json({ limit: ROUTER_JSON_LIMIT }),
         async (req, res) => {
+            // Fail closed: with no token configured, anyone could post deploy markers.
             const secret = process.env.GITLAB_WEBHOOK_TOKEN;
-            if (secret && req.headers['x-gitlab-token'] !== secret) {
+            if (!secret) {
+                return res.status(503).json({ error: 'webhook secret not configured' });
+            }
+            if (!safeEq(String(req.headers['x-gitlab-token'] || ''), secret)) {
                 return res.status(401).json({ error: 'Invalid GitLab token' });
             }
             const marker = {
@@ -240,7 +250,7 @@ function captureRawBody(req, _res, buf) {
 
 function verifyGithubSignature(req) {
     const secret = process.env.GITHUB_WEBHOOK_SECRET;
-    if (!secret) return true;   // no secret configured → don't fail open outside of prod
+    if (!secret) return false;   // no secret configured: nothing can verify
     const sig = req.headers['x-hub-signature-256'];
     if (!sig || !req.rawBody) return false;
     const hmac = crypto.createHmac('sha256', secret).update(req.rawBody).digest('hex');

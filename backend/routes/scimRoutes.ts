@@ -212,17 +212,9 @@ export default function scimRoutes(pool) {
 
             const desired = active ? 'active' : 'suspended';
             if (user.status !== desired) {
-                const upd = await query(
-                    `UPDATE pgmonitoringtool.users u
-                        SET status = $2
-                       FROM pgmonitoringtool.workspace_members wm
-                      WHERE u.id = $1
-                        AND wm.user_id = u.id
-                        AND wm.workspace_id = $3
-                      RETURNING u.id, u.email, u.username, u.status, u.created_at`,
-                    [user.id, desired, req.workspaceId]
-                );
-                if (upd.rows[0]) user = upd.rows[0];
+                const result = await applyScimStatus(req.workspaceId, user.id, desired);
+                if (result.user) user = result.user;
+                else if (result.detached) user = { ...user, status: 'suspended' };
             }
 
             res.status(createdNew ? 201 : 200).json(toScimUser({ ...user, role: 'viewer' }));
@@ -247,17 +239,14 @@ export default function scimRoutes(pool) {
                 }
             }
             if (active !== undefined) {
-                // Belt-and-braces: constrain UPDATE through workspace_members
-                // join so a compromised SCIM token cannot fan out globally.
-                await query(
-                    `UPDATE pgmonitoringtool.users u
-                        SET status = $2
-                       FROM pgmonitoringtool.workspace_members wm
-                      WHERE u.id = $1
-                        AND wm.user_id = u.id
-                        AND wm.workspace_id = $3`,
-                    [Number(req.params.id), active ? 'active' : 'suspended', req.workspaceId]
+                const result = await applyScimStatus(
+                    req.workspaceId,
+                    Number(req.params.id),
+                    active ? 'active' : 'suspended',
                 );
+                // Deactivated by leaving this workspace: no longer a member, so
+                // answer with the user as this workspace now sees them.
+                if (result.detached) return res.json(toScimUser({ ...existing, status: 'suspended' }));
             }
             const user = await findUserInWorkspace(req.workspaceId, req.params.id);
             if (!user) return scimError(res, 404, 'user not found');
@@ -296,6 +285,44 @@ export default function scimRoutes(pool) {
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
 // ─────────────────────────────────────────────────────────────────────────────
+/**
+ * Apply a SCIM activate / deactivate for a member of `workspaceId`.
+ *
+ * users.status is global: suspending it locks the user out of every
+ * workspace. A workspace's SCIM token may therefore change it only for a user
+ * who belongs to that workspace alone and holds no platform admin role. For
+ * anyone else, deactivating removes their membership of this workspace and
+ * leaves the account itself alone; activating changes nothing.
+ *
+ * Returns { user } with the updated users row when status changed,
+ * { detached: true } when the membership was removed instead, or {}.
+ */
+async function applyScimStatus(workspaceId, userId, desired) {
+    const upd = await query(
+        `UPDATE pgmonitoringtool.users u
+            SET status = $2
+           FROM pgmonitoringtool.workspace_members wm
+          WHERE u.id = $1
+            AND wm.user_id = u.id
+            AND wm.workspace_id = $3
+            AND COALESCE(u.role, '') NOT IN ('admin', 'super_admin', 'superadmin')
+            AND NOT EXISTS (SELECT 1 FROM pgmonitoringtool.workspace_members o
+                             WHERE o.user_id = u.id AND o.workspace_id <> $3)
+          RETURNING u.id, u.email, u.username, u.status, u.created_at`,
+        [userId, desired, workspaceId]
+    );
+    if (upd.rows[0]) return { user: upd.rows[0] };
+    if (desired === 'suspended') {
+        await query(
+            `DELETE FROM pgmonitoringtool.workspace_members
+              WHERE workspace_id = $1 AND user_id = $2`,
+            [workspaceId, userId]
+        );
+        return { detached: true };
+    }
+    return {};
+}
+
 async function findUserInWorkspace(workspaceId, userId) {
     const { rows } = await query(
         `SELECT u.id, u.email, u.username, u.status, wm.role, u.created_at

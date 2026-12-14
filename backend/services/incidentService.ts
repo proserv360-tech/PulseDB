@@ -367,9 +367,33 @@ export async function acknowledgeIncident(pool, incidentId, actor, { via = 'api'
     }
 }
 
-/** Fetch one incident. */
-export async function getIncident(pool, incidentId) {
-    const { rows } = await pool.query(`SELECT * FROM ${S}.incidents WHERE id = $1`, [incidentId]);
+/**
+ * SQL condition: the incident is visible to the user whose id is `param`.
+ * An incident on a connection belongs to that connection's owner (connections
+ * are private). One with no connection, or whose connection has since been
+ * deleted (incidents.connection_id has no foreign key), is everyone's, so it
+ * can still be closed. Used for reading and for changing alike, so the list
+ * never shows what its buttons cannot act on. For queries on incidents
+ * without an alias.
+ */
+const visibleToSql = (param: string) =>
+    `(${S}.incidents.connection_id IS NULL
+      OR NOT EXISTS (SELECT 1 FROM ${S}.pulsedb_connections c
+                      WHERE c.id = ${S}.incidents.connection_id
+                        AND c.user_id IS DISTINCT FROM ${param}))`;
+
+/**
+ * Fetch one incident. With `visibleTo` (a user id), only an incident that user
+ * may see (see visibleToSql); null means no restriction (admins, the system).
+ */
+export async function getIncident(pool, incidentId, { visibleTo = null } = {}) {
+    const { rows } =
+        visibleTo == null
+            ? await pool.query(`SELECT * FROM ${S}.incidents WHERE id = $1`, [incidentId])
+            : await pool.query(`SELECT * FROM ${S}.incidents WHERE id = $1 AND ${visibleToSql('$2')}`, [
+                  incidentId,
+                  visibleTo,
+              ]);
     return rows[0] ?? null;
 }
 
@@ -526,7 +550,7 @@ export async function autoCloseStale(pool, { staleMinutes = 60, category = null 
 }
 
 /** Recent incidents for the dashboard and for the alert table. */
-export async function listIncidents(pool, { limit = 50, phase = null, priority = null, owner = null, overdueOnly = false } = {}) {
+export async function listIncidents(pool, { limit = 50, phase = null, priority = null, owner = null, overdueOnly = false, visibleTo = null } = {}) {
     const conditions = [];
     const params = [];
     const add = (sql, value) => { params.push(value); conditions.push(sql.replace('$?', `$${params.length}`)); };
@@ -535,6 +559,8 @@ export async function listIncidents(pool, { limit = 50, phase = null, priority =
     if (priority) add('priority = $?', priority);
     if (owner) add('owner = $?', owner);
     if (overdueOnly) conditions.push(`status NOT IN ('resolved','closed') AND resolution_due_at < now()`);
+    // Only what this user may see (see visibleToSql); null: everything.
+    if (visibleTo != null) add(visibleToSql('$?'), visibleTo);
 
     params.push(Math.min(Number(limit) || 50, 500));
 

@@ -9,6 +9,7 @@
 
 import { Router } from 'express';
 import { AnomalyDetector, RootCauseAnalyzer, RemediationEngine, NaturalLanguageQuery } from '../services/aiMonitoringService.js';
+import { requireRole } from '../middleware/authenticate.js';
 
 function log(level, message, meta = {}) {
     const fn = level === 'ERROR' ? console.error : console.log;
@@ -393,7 +394,9 @@ export default function aiMonitoringRoutes(pool, authenticate) {
      * Execute a suggested remediation
      * Body: { action: {...}, confirm: boolean }
      */
-    router.post('/ai-monitoring/remediate', authenticate, async (req, res) => {
+    // Admins only, like /api/query: remediation changes the database. And only
+    // catalog SQL runs (see RemediationEngine.resolveAction), never SQL from the body.
+    router.post('/ai-monitoring/remediate', authenticate, requireRole('admin', 'super_admin'), async (req, res) => {
         try {
             const { action, confirm } = req.body;
 
@@ -405,7 +408,12 @@ export default function aiMonitoringRoutes(pool, authenticate) {
                 return res.status(400).json({ error: 'confirm must be true to execute remediation' });
             }
 
-            const result = await RemediationEngine.executeAction(pool, action);
+            const resolved = RemediationEngine.resolveAction(action);
+            if (!resolved.ok) {
+                return res.status(400).json({ error: resolved.error });
+            }
+
+            const result = await RemediationEngine.executeAction(pool, resolved.action);
 
             res.json({
                 timestamp: new Date().toISOString(),

@@ -1,5 +1,6 @@
 // @ts-nocheck
 import { Router } from 'express';
+import { requireRole } from '../middleware/authenticate.js';
 
 export default function adminRoutes(authenticate, cached, CONFIG, reqPool, cache, log) {
     const router = Router();
@@ -26,9 +27,13 @@ export default function adminRoutes(authenticate, cached, CONFIG, reqPool, cache
         }
     });
 
-    router.get('/admin/cache/stats', authenticate, (req, res) => res.json(cache.stats()));
+    // The response cache is process-wide: clearing it makes every dashboard hit
+    // the monitored databases again, so both cache endpoints are admin-only.
+    const adminOnly = requireRole('admin', 'super_admin');
 
-    router.post('/admin/cache/clear', authenticate, (req, res) => {
+    router.get('/admin/cache/stats', authenticate, adminOnly, (req, res) => res.json(cache.stats()));
+
+    router.post('/admin/cache/clear', authenticate, adminOnly, (req, res) => {
         cache.clear();
         res.json({ success: true });
     });

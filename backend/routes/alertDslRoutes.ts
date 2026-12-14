@@ -83,17 +83,21 @@ export default function alertDslRoutes(pool, authenticate, metricsProviderFactor
                 if (!v.ok) return res.status(400).json(v);
 
                 if (id) {
-                    await query(
+                    // Only a rule of the caller's own workspace. Matching on id
+                    // alone let an editor rewrite any workspace's rule (and the
+                    // global ones from /api/alerts/rules), webhooks included.
+                    const upd = await query(
                         `UPDATE pgmonitoringtool.alert_rules
                             SET name = $2, expression = $3, severity = $4,
                                 connection_id = $5, cooldown_minutes = $6,
                                 slack_webhook = $7, pagerduty_key = $8,
                                 runbook_url = $9, enabled = $10,
                                 updated_at = now()
-                          WHERE id = $1`,
+                          WHERE id = $1 AND workspace_id = $11`,
                         [id, name, expression, severity, connectionId, cooldownMinutes,
-                         slackWebhook, pagerdutyKey, runbookUrl, enabled]
+                         slackWebhook, pagerdutyKey, runbookUrl, enabled, req.workspace.id]
                     );
+                    if (!upd.rowCount) return res.status(404).json({ error: 'rule not found' });
                     await writeAudit({
                         actor_id: req.user?.id,
                         action: 'alert_rule.update',
@@ -155,8 +159,11 @@ export default function alertDslRoutes(pool, authenticate, metricsProviderFactor
         requireWorkspaceRole('editor'),
         async (req, res, next) => {
             try {
-                await query(`DELETE FROM pgmonitoringtool.alert_rules WHERE id = $1`,
-                    [Number(req.params.id)]);
+                // Scoped to the caller's workspace, like the update above.
+                const del = await query(
+                    `DELETE FROM pgmonitoringtool.alert_rules WHERE id = $1 AND workspace_id = $2`,
+                    [Number(req.params.id), req.workspace.id]);
+                if (!del.rowCount) return res.status(404).json({ error: 'rule not found' });
                 await writeAudit({
                     actor_id: req.user?.id,
                     action: 'alert_rule.delete',

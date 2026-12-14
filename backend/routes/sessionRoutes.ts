@@ -235,7 +235,9 @@ export default function sessionRoutes(pool, authenticate, requireScreen, require
     router.delete('/api-keys/:id', authenticate, async (req, res) => {
         try {
             const keyId = parseInt(req.params.id);
-            const ok    = await revokeApiKey(pool, keyId, req.user.id);
+            // Non-admins only match their own keys; someone else's key is a 404.
+            const isAdminUser = ['admin', 'super_admin'].includes(req.user.role);
+            const ok    = await revokeApiKey(pool, keyId, req.user.id, isAdminUser ? null : req.user.id);
             if (!ok) return res.status(404).json({ error: 'Key not found or already revoked' });
 
             await writeAudit(pool, {

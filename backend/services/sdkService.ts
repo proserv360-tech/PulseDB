@@ -73,6 +73,102 @@ export async function registerApp(pool, { name, appType, environment = 'producti
   };
 }
 
+// ── Workspace of an SDK application ──────────────────────────────────────────
+// sdk_applications has no workspace column. An app's workspace (where its OTLP
+// spans go) is recorded in config.workspaceId when the app is created, so its
+// data never follows the creator's later memberships. Clients cannot set it:
+// registerApp's callers and updateApp keep the server's value.
+
+const PLATFORM_ADMIN_ROLES = new Set(['admin', 'super_admin', 'superadmin']);
+
+/** The user's workspace ids, oldest membership first. Throws 42P01 when the workspace tables are missing. */
+async function membershipIds(pool, userId) {
+  const { rows } = await pool.query(
+    `SELECT workspace_id FROM ${S}.workspace_members WHERE user_id = $1 ORDER BY created_at ASC`,
+    [userId]
+  );
+  return rows.map((r) => Number(r.workspace_id));
+}
+
+/**
+ * For a user in no workspace (password sign-ins never get a membership; only
+ * SCIM and SAML sign-ups do): the default workspace when it is the only one,
+ * or when the user is a platform admin. Otherwise null.
+ */
+async function defaultWorkspaceFor(pool, userId) {
+  const {
+    rows: [w],
+  } = await pool.query(
+    `SELECT count(*)::int AS n, min(id) AS first_id, min(id) FILTER (WHERE slug = 'default') AS default_id
+       FROM ${S}.workspaces`
+  );
+  if (w?.n === 1) return Number(w.first_id);
+  if (!w?.default_id || !userId) return null;
+  const {
+    rows: [u],
+  } = await pool.query(`SELECT role FROM ${S}.users WHERE id = $1`, [userId]);
+  return PLATFORM_ADMIN_ROLES.has(u?.role) ? Number(w.default_id) : null;
+}
+
+/**
+ * The workspace a new SDK app belongs to, resolved as resolveWorkspace
+ * resolves its creator's: a workspace the request names (x-workspace-id /
+ * ?workspace=) that they belong to, or any existing one for a platform admin;
+ * otherwise their first membership; otherwise the default workspace (see
+ * defaultWorkspaceFor). null when none applies, or the workspace tables are
+ * missing. Throws status 403 for a named workspace the creator may not use.
+ */
+export async function workspaceForNewApp(pool, user, namedWorkspaceId = 0) {
+  try {
+    const ids = await membershipIds(pool, user.id);
+    if (namedWorkspaceId) {
+      if (ids.includes(namedWorkspaceId)) return namedWorkspaceId;
+      if (PLATFORM_ADMIN_ROLES.has(user.role)) {
+        const { rows } = await pool.query(`SELECT id FROM ${S}.workspaces WHERE id = $1`, [namedWorkspaceId]);
+        if (rows[0]) return namedWorkspaceId;
+      }
+      throw Object.assign(new Error('forbidden_workspace'), { status: 403 });
+    }
+    return ids[0] ?? (await defaultWorkspaceFor(pool, user.id));
+  } catch (e) {
+    if (e?.code === '42P01') return null;
+    throw e;
+  }
+}
+
+/**
+ * The workspace an SDK application's spans go to: the one recorded when it was
+ * created. For an app created before workspaces were recorded: its creator's
+ * workspace when they belong to exactly one, else the default workspace (see
+ * defaultWorkspaceFor). A creator in several workspaces gives no answer
+ * (status 409): picking their earliest sent one tenant's traces to another.
+ * With no workspace tables, workspace 1, as resolveWorkspace falls back.
+ *
+ * @returns {Promise<{id: number} | {status: number, error: string}>}
+ */
+export async function workspaceOfApp(pool, app) {
+  const config = typeof app.config === 'string' ? JSON.parse(app.config || '{}') : app.config || {};
+  const recorded = Number(config.workspaceId);
+  if (recorded > 0) return { id: recorded };
+  try {
+    const ids = app.created_by ? await membershipIds(pool, app.created_by) : [];
+    if (ids.length === 1) return { id: ids[0] };
+    if (ids.length > 1) {
+      return {
+        status: 409,
+        error:
+          'workspace_ambiguous: the creator of this SDK app belongs to several workspaces. ' +
+          'Create the app again from the workspace it belongs to; new apps record their workspace.',
+      };
+    }
+    const fallback = await defaultWorkspaceFor(pool, app.created_by);
+    return fallback ? { id: fallback } : { status: 401, error: 'workspace unresolved' };
+  } catch (e) {
+    if (e?.code === '42P01') return { id: 1 };
+    throw e;
+  }
+}
+
 /**
  * Authenticate an SDK API key
  * Looks up the app by key hash and updates last_heartbeat_at
@@ -262,12 +358,13 @@ export async function getAppById(pool, appId) {
  * @param {string} [updates.environment] - Environment (production, staging, dev)
  * @param {string} [updates.status] - Status (active, paused, disabled)
  * @param {Object} [updates.config] - Configuration object
+ * @param {number|null} [ownerId=null] - When set, only an app created by this user matches
  * @returns {Promise<Object|null>} The updated application record or null if not found
  */
-export async function updateApp(pool, appId, updates) {
+export async function updateApp(pool, appId, updates, ownerId = null) {
   const fields = [];
-  const values = [appId];
-  let paramIndex = 2;
+  const values = [appId, ownerId];
+  let paramIndex = 3;
 
   if (updates.name !== undefined) {
     fields.push(`name = $${paramIndex}`);
@@ -288,13 +385,23 @@ export async function updateApp(pool, appId, updates) {
   }
 
   if (updates.config !== undefined) {
-    fields.push(`config = $${paramIndex}`);
-    values.push(JSON.stringify(updates.config));
+    // The app's workspace (config.workspaceId) is the server's to set: keep the
+    // stored one and drop any the client sends, or a client could aim its
+    // spans at another workspace.
+    fields.push(
+      `config = ($${paramIndex}::jsonb - 'workspaceId')
+                || CASE WHEN config ? 'workspaceId'
+                        THEN jsonb_build_object('workspaceId', config->'workspaceId')
+                        ELSE '{}'::jsonb END`
+    );
+    values.push(JSON.stringify(updates.config ?? {}));
     paramIndex++;
   }
 
   if (fields.length === 0) {
-    return getAppById(pool, appId);
+    const app = await getAppById(pool, appId);
+    if (app && ownerId !== null && String(app.created_by) !== String(ownerId)) return null;
+    return app;
   }
 
   fields.push(`updated_at = now()`);
@@ -302,7 +409,7 @@ export async function updateApp(pool, appId, updates) {
   const query = `
     UPDATE ${S}.sdk_applications
     SET ${fields.join(', ')}
-    WHERE id = $1
+    WHERE id = $1 AND ($2::int IS NULL OR created_by = $2::int)
     RETURNING id, name, app_type, environment, api_key_prefix, status, config, last_heartbeat_at, created_by, created_at, updated_at
   `;
 
@@ -311,21 +418,43 @@ export async function updateApp(pool, appId, updates) {
 }
 
 /**
+ * Rotate an application's API key in place. The old key stops working at once.
+ *
+ * @param {Pool} pool - Database connection pool
+ * @param {number} appId - The application ID
+ * @param {number|null} [ownerId=null] - When set, only an app created by this user matches
+ * @returns {Promise<{key: string, record: Object}|null>} The new raw key (shown once) and the app, or null if not found
+ */
+export async function regenerateAppKey(pool, appId, ownerId = null) {
+  const rawKey = generateSdkKey();
+  const result = await pool.query(
+    `UPDATE ${S}.sdk_applications
+        SET api_key_hash = $3, api_key_prefix = $4, updated_at = now()
+      WHERE id = $1 AND ($2::int IS NULL OR created_by = $2::int)
+      RETURNING id, name, app_type, environment, api_key_prefix, status, config, last_heartbeat_at, created_by, created_at, updated_at`,
+    [appId, ownerId, hashSdkKey(rawKey), getKeyPrefix(rawKey)]
+  );
+  if (!result.rows[0]) return null;
+  return { key: rawKey, record: result.rows[0] };
+}
+
+/**
  * Soft-delete an application (sets status to 'disabled')
  *
  * @param {Pool} pool - Database connection pool
  * @param {number} appId - The application ID
+ * @param {number|null} [ownerId=null] - When set, only an app created by this user matches
  * @returns {Promise<Object|null>} The updated application record or null if not found
  */
-export async function deleteApp(pool, appId) {
+export async function deleteApp(pool, appId, ownerId = null) {
   // Hard delete — also cascades to sdk_events via ON DELETE CASCADE
   const query = `
     DELETE FROM ${S}.sdk_applications
-    WHERE id = $1
+    WHERE id = $1 AND ($2::int IS NULL OR created_by = $2::int)
     RETURNING id, name
   `;
 
-  const result = await pool.query(query, [appId]);
+  const result = await pool.query(query, [appId, ownerId]);
   return result.rows[0] || null;
 }
 
@@ -371,10 +500,11 @@ export async function listEvents(pool, filters = {}) {
   }
 
   if (filters.search) {
+    // One placeholder used twice, so one value. Pushing it twice made every
+    // later placeholder point at the wrong value.
     whereClause += ` AND (title ILIKE $${paramIndex} OR message ILIKE $${paramIndex})`;
     params.push(`%${filters.search}%`);
-    params.push(`%${filters.search}%`);
-    paramIndex += 2;
+    paramIndex++;
   }
 
   if (filters.fromDate) {

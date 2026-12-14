@@ -15,7 +15,9 @@
  * function instances.
  */
 import { pool } from '../core/adminPool.js';
+import { decrypt, encrypt } from './encryptionService.js';
 import { log } from './logger.js';
+import { isPrivateAddress, parseIp, privateNetworksAllowed } from './ssrfGuard.js';
 
 const S = 'pgmonitoringtool';
 
@@ -43,9 +45,12 @@ export function isLocalOnlyHost(host) {
         .split('\\')[0]
         .toLowerCase();
     if (!h) return false;
-    if (['localhost', '.', '(local)', '::1'].includes(h)) return true;
-    if (/^(127|10)\.\d+\.\d+\.\d+$/.test(h) || /^192\.168\.\d+\.\d+$/.test(h)) return true;
-    if (/^172\.(1[6-9]|2\d|3[01])\.\d+\.\d+$/.test(h)) return true;
+    if (['localhost', '.', '(local)'].includes(h)) return true;
+    // An IP literal however it is written (::ffff:a00:5 is 10.0.0.5, :: and
+    // 0:0:0:0:0:0:0:1 are local): private, loopback, link-local and unspecified
+    // addresses are on someone's own network. Any other spelling used to read
+    // as a public host and was dialed from the server.
+    if (parseIp(h)) return isPrivateAddress(h);
     if (/\.(local|lan|internal|home|corp|localdomain)$/.test(h)) return true;
     return !h.includes('.') && !h.includes(':'); // single-label computer name
 }
@@ -55,6 +60,39 @@ const normEngine = (t) => {
     return s === 'sqlserver' || s === 'sql-server' ? 'mssql' : s;
 };
 
+/** Cloud deployments (or PULSEDB_ROUTE_VIA_AGENT=1) reach private hosts through an agent. */
+const routeViaAgent = () => process.env.VERCEL === '1' || process.env.PULSEDB_ROUTE_VIA_AGENT === '1';
+
+/** Does this connection go through the user's PulseDB Agent when one is online? */
+function agentRoutable({ dbType, host }) {
+    return routeViaAgent() && AGENT_ENGINES.has(normEngine(dbType)) && isLocalOnlyHost(host);
+}
+
+/**
+ * Must this connection go through a PulseDB Agent? True on a cloud deployment
+ * for an engine the agent serves on a private/local host. Such a host is never
+ * dialed from the server: with no agent online the caller reports that instead.
+ * Not when the server may reach private networks itself
+ * (PULSEDB_ALLOW_PRIVATE_NETWORKS=true, e.g. a cloud deployment with private
+ * networking): an online agent is still used, and without one the server dials.
+ * (A connection behind an SSH tunnel is reached from the SSH server; callers
+ * check that themselves.)
+ */
+export function needsAgent({ dbType, host }) {
+    return agentRoutable({ dbType, host }) && !privateNetworksAllowed();
+}
+
+/** The error for a connection that needs an agent when none of the user's agents is online. */
+export function agentOfflineError(host) {
+    return Object.assign(
+        new Error(
+            `No PulseDB Agent is online for ${host}. On that machine, run setup.cmd from the agent folder ` +
+                '(on a server: Run as administrator).',
+        ),
+        { code: 'AGENT_OFFLINE' },
+    );
+}
+
 /**
  * On a cloud deployment, which online PulseDB Agent of this user can reach a
  * connection's private/local host? Lets an ordinary connection (host
@@ -62,11 +100,15 @@ const normEngine = (t) => {
  * the connection's own credentials. Prefers the agent running on the named
  * machine; otherwise the user's only online agent. Self-hosted installs reach
  * such hosts directly and are not routed (PULSEDB_ROUTE_VIA_AGENT=1 forces it).
+ *
+ * When several online agents claim the same machine, the oldest wins: the one
+ * that registered it first. Preferring the freshest heartbeat let any holder of
+ * a newer key of this user (each claim refreshes it) take the jobs, with the
+ * relayed passwords in them, away from the real agent.
  * @returns {Promise<{ id: number, name: string, machine: string|null } | null>}
  */
 export async function findAgentRoute({ dbType, host, userId }) {
-    if (process.env.VERCEL !== '1' && process.env.PULSEDB_ROUTE_VIA_AGENT !== '1') return null;
-    if (!pool || !userId || !AGENT_ENGINES.has(normEngine(dbType)) || !isLocalOnlyHost(host)) return null;
+    if (!pool || !userId || !agentRoutable({ dbType, host })) return null;
     const { rows } = await pool.query(
         `SELECT id, name, config->>'machine' AS machine
            FROM ${S}.sdk_applications
@@ -74,7 +116,7 @@ export async function findAgentRoute({ dbType, host, userId }) {
             AND config->>'pulsedbAgent' = 'true'
             AND config->'capabilities' ? 'relay'
             AND last_heartbeat_at > now() - interval '${OFFLINE_AFTER_MS / 1000} seconds'
-          ORDER BY last_heartbeat_at DESC`,
+          ORDER BY id`,
         [userId],
     );
     if (!rows.length) return null;
@@ -87,6 +129,43 @@ export function ago(ms) {
     const s = Math.max(0, Math.round(ms / 1000));
     const [n, unit] = s < 120 ? [s, 'second'] : s < 7200 ? [Math.round(s / 60), 'minute'] : s < 172_800 ? [Math.round(s / 3600), 'hour'] : [Math.round(s / 86_400), 'day'];
     return `${n} ${unit}${n === 1 ? '' : 's'} ago`;
+}
+
+/**
+ * A relayed connection's login as it may be stored in agent_jobs: the password
+ * encrypted (passwordEnc) with the key that protects saved connection
+ * passwords, never in plain text. claimJobs decrypts it for the agent.
+ */
+export function sealConnection(conn) {
+    if (!conn || !Object.prototype.hasOwnProperty.call(conn, 'password')) return conn;
+    const { password, ...rest } = conn;
+    return password ? { ...rest, passwordEnc: encrypt(String(password)) } : rest;
+}
+
+const sealPayload = (payload) =>
+    payload?.connection ? { ...payload, connection: sealConnection(payload.connection) } : payload;
+
+// Decrypting is a deliberately slow key derivation, and every job of one
+// adapter carries the same ciphertext: remember a few recent ones.
+const opened = new Map();
+const OPENED_MAX = 64;
+
+function openPassword(passwordEnc) {
+    let password = opened.get(passwordEnc);
+    if (password === undefined) {
+        password = decrypt(passwordEnc);
+        if (opened.size >= OPENED_MAX) opened.delete(opened.keys().next().value);
+        opened.set(passwordEnc, password);
+    }
+    return password;
+}
+
+/** The payload as the agent expects it: the stored passwordEnc turned back into password. */
+function openPayload(payload) {
+    const p = typeof payload === 'string' ? JSON.parse(payload || '{}') : payload || {};
+    if (!p.connection?.passwordEnc) return p;
+    const { passwordEnc, ...rest } = p.connection;
+    return { ...p, connection: { ...rest, password: openPassword(passwordEnc) } };
 }
 
 /**
@@ -109,11 +188,12 @@ export async function runAgentJob({ appId, target, op, payload = {}, timeoutMs =
 
     if (Math.random() < 0.05) purgeStaleJobs().catch(() => {});
 
+    // The row is in the admin database until the requester deletes it: no plain-text password in it.
     const {
         rows: [job],
     } = await pool.query(
         `INSERT INTO ${S}.agent_jobs (app_id, target, op, payload) VALUES ($1, $2, $3, $4) RETURNING id`,
-        [appId, target, op, JSON.stringify(payload)],
+        [appId, target, op, JSON.stringify(sealPayload(payload))],
     );
     const deadline = Date.now() + timeoutMs;
     try {
@@ -128,7 +208,8 @@ export async function runAgentJob({ appId, target, op, payload = {}, timeoutMs =
         }
         throw new Error(`PulseDB Agent "${app.name}" did not answer within ${Math.round(timeoutMs / 1000)}s.`);
     } finally {
-        // Results can contain query data; never leave them behind.
+        // Done, failed or given up: results can contain query data and the
+        // payload a login, so the row goes now (purgeStaleJobs is the backstop).
         await pool.query(`DELETE FROM ${S}.agent_jobs WHERE id = $1`, [job.id]).catch(() => {});
     }
 }
@@ -154,9 +235,32 @@ export async function claimJobs(appId, { max = 8, waitMs = 8_000 } = {}) {
               RETURNING id, target, op, payload`,
             [appId, Math.min(Math.max(max, 1), 32)],
         );
-        if (rows.length || Date.now() >= deadline) return rows;
+        if (rows.length) return openClaimed(appId, rows);
+        if (Date.now() >= deadline) return rows;
         await sleep(CLAIM_POLL_MS);
     }
+}
+
+/**
+ * Decrypt each claimed job's login for the agent. A job whose password cannot
+ * be decrypted (e.g. ENCRYPTION_KEY changed) fails at once rather than
+ * reaching the agent without its password.
+ */
+async function openClaimed(appId, rows) {
+    const out = [];
+    for (const row of rows) {
+        try {
+            out.push({ ...row, payload: openPayload(row.payload) });
+        } catch (e) {
+            // e.message is the decryption failure only; it never contains the secret.
+            log('WARN', 'Agent job login could not be decrypted', { appId, jobId: row.id, error: e.message });
+            await completeJob(appId, row.id, {
+                ok: false,
+                error: 'PulseDB could not decrypt the saved password for this connection. Enter the password again.',
+            }).catch(() => {});
+        }
+    }
+    return out;
 }
 
 /** Record an agent's result. Only the agent that claimed the job can complete it. */
@@ -176,8 +280,16 @@ export async function completeJob(appId, jobId, { ok, result, error }) {
     return rowCount > 0;
 }
 
+/**
+ * Backstop for rows runAgentJob could not delete (e.g. its function instance
+ * was stopped): anything old, and finished results nobody is waiting for.
+ */
 export async function purgeStaleJobs() {
-    await pool.query(`DELETE FROM ${S}.agent_jobs WHERE created_at < now() - interval '10 minutes'`);
+    await pool.query(
+        `DELETE FROM ${S}.agent_jobs
+          WHERE created_at < now() - interval '10 minutes'
+             OR finished_at < now() - interval '2 minutes'`,
+    );
 }
 
 /**

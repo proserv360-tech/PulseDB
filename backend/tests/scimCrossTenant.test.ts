@@ -105,9 +105,25 @@ function installFakePool({ users, members, tokens }) {
             const [user_id, newStatus, ws_id] = params;
             const belongs = members.find(m => m.user_id === user_id && m.workspace_id === ws_id);
             if (!belongs) return { rows: [] }; // correctly no-op for cross-tenant
+            // users.status is global: it must not change for a user who is
+            // also in another workspace (see applyScimStatus).
+            if (!sql.includes('not exists')) {
+                throw new Error('regression: UPDATE users.status without the other-workspace guard');
+            }
+            const elsewhere = members.some(m => m.user_id === user_id && m.workspace_id !== ws_id);
             const u = users.find(x => x.id === user_id);
+            if (elsewhere || ['admin', 'super_admin', 'superadmin'].includes(u?.role)) return { rows: [] };
             if (u) u.status = newStatus;
             return { rows: u ? [{ ...u, role: 'viewer' }] : [] };
+        }
+
+        // Deactivating a user shared with another workspace drops only this
+        // workspace's membership.
+        if (sql.startsWith('delete from pgmonitoringtool.workspace_members')) {
+            const [workspace_id, user_id] = params;
+            const i = members.findIndex(m => m.workspace_id === workspace_id && m.user_id === user_id);
+            if (i >= 0) members.splice(i, 1);
+            return { rows: [], rowCount: i >= 0 ? 1 : 0 };
         }
 
         // findUserInWorkspace — the pre-flight scoped SELECT
@@ -217,8 +233,10 @@ test('CRIT-1: workspace-1 SCIM token cannot suspend workspace-2 user via POST /U
 
 test('CRIT-1: POST /Users still works for a user already in the caller workspace', async () => {
     const fixture = seed();
-    // Put user 99 in workspace 1 too, so the caller legitimately owns them.
-    fixture.members.push({ workspace_id: 1, user_id: 99, role: 'viewer' });
+    // Make user 99 a member of workspace 1 only, so the caller legitimately
+    // owns them. (A user also in workspace 2 keeps their global status: see
+    // tests/ssoRoleScope.test.ts.)
+    fixture.members = [{ workspace_id: 1, user_id: 99, role: 'viewer' }];
     const fake = installFakePool(fixture);
     try {
         await withServer(async (base) => {
@@ -278,7 +296,8 @@ test('CRIT-2: workspace-1 SCIM token gets 404 on PATCH of workspace-2 user (and 
 
 test('CRIT-2: PATCH succeeds when token and user share a workspace', async () => {
     const fixture = seed();
-    fixture.members.push({ workspace_id: 1, user_id: 99, role: 'viewer' });
+    // Workspace 1 only, as above.
+    fixture.members = [{ workspace_id: 1, user_id: 99, role: 'viewer' }];
     const fake = installFakePool(fixture);
     try {
         await withServer(async (base) => {

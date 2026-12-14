@@ -229,13 +229,18 @@ export async function provisionUserFromAssertion(workspaceId, profile) {
         // Random placeholder password — the user will never use password
         // login because they're SSO-only. We still respect the NOT NULL
         // column if it exists.
+        //
+        // users.role is the platform-wide role, so a new SSO user gets the
+        // lowest one ('viewer', as SCIM does). The IdP-derived role is a
+        // workspace role and lives only in workspace_members below: writing it
+        // here turned a workspace IdP's 'pulsedb-admin' group into a platform admin.
         const passwordHash = crypto.randomBytes(32).toString('hex');
         const ins = await query(
             `INSERT INTO pgmonitoringtool.users
                 (username, email, password_hash, role, status, created_at)
-             VALUES ($1, $2, $3, $4, 'active', now())
+             VALUES ($1, $2, $3, 'viewer', 'active', now())
              RETURNING id`,
-            [email, email, passwordHash, role]
+            [email, email, passwordHash]
         );
         userId = ins.rows[0].id;
     }

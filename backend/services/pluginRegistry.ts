@@ -74,6 +74,9 @@ export async function publishPlugin(manifest, publishedBy) {
         throw err;
     }
     const { slug, version, name, description = '', author = null } = manifest;
+    // Only the original publisher may update a slug. Without the WHERE, anyone
+    // able to publish could replace another publisher's manifest, and every
+    // workspace that installed it would pick up the new one.
     const { rows } = await query(
         `INSERT INTO pgmonitoringtool.plugins
             (slug, name, description, author, version, manifest, published_by)
@@ -85,9 +88,15 @@ export async function publishPlugin(manifest, publishedBy) {
             version = EXCLUDED.version,
             manifest = EXCLUDED.manifest,
             updated_at = now()
+          WHERE plugins.published_by = EXCLUDED.published_by
          RETURNING id, slug, version`,
         [slug, name, description, author, version, manifest, publishedBy || null]
     );
+    if (!rows[0]) {
+        const err = new Error('slug owned by another publisher');
+        err.status = 409;
+        throw err;
+    }
     return rows[0];
 }
 

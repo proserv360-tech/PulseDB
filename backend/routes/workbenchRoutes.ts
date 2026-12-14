@@ -128,10 +128,12 @@ export default function workbenchRoutes(pool, authenticate) {
         requireWorkspaceRole('editor'),
         async (req, res, next) => {
             try {
+                // Trusted values last: a body carrying workspaceId or id must not
+                // redirect the update to another workspace's row.
                 const updated = await updateSavedQuery(pool, {
+                    ...req.body,
                     workspaceId: req.workspace.id,
                     id: Number(req.params.id),
-                    ...req.body,
                 });
                 if (!updated) return res.status(404).json({ error: 'not found' });
                 res.json({ query: updated });
@@ -326,10 +328,11 @@ export default function workbenchRoutes(pool, authenticate) {
         requireWorkspaceRole('editor'),
         async (req, res, next) => {
             try {
+                // Trusted values last, as for saved queries above.
                 const updated = await updateSnippet(pool, {
+                    ...req.body,
                     workspaceId: req.workspace.id,
                     id: Number(req.params.id),
-                    ...req.body,
                 });
                 if (!updated) return res.status(404).json({ error: 'not found' });
                 res.json({ snippet: updated });

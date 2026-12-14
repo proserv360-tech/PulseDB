@@ -13,7 +13,7 @@ import {
     setUserActiveSchema,
 } from '../../core/activeSelection.js';
 import { buildSslOption, pool } from '../../core/adminPool.js';
-import { findAgentRoute, rememberRemovedTarget } from '../../services/agentRelay.js';
+import { agentOfflineError, findAgentRoute, needsAgent, rememberRemovedTarget } from '../../services/agentRelay.js';
 import { createAgentRelayAdapter } from '../../services/dbAdapters/agentRelayAdapter.js';
 import { authenticate } from '../../core/auth.js';
 import { IS_PROD } from '../../core/config.js';
@@ -44,6 +44,7 @@ import { cache, cached } from '../../core/responseCache.js';
 import { getAdapter as getDbAdapter } from '../../services/dbAdapters/index.js';
 import { getPublicKey, unwrapField } from '../../services/encryptionService.js';
 import { log } from '../../services/logger.js';
+import { hostRefusal, privateNetworksAllowed } from '../../services/ssrfGuard.js';
 import { closeTunnel } from '../../services/sshTunnel.js';
 import { classifyConnectionError, DiagnosticCodes } from '../../services/systemDiagnostics.js';
 
@@ -444,6 +445,9 @@ export default function registerConnectionRoutes(app) {
             }
             const agentRoute = await agentRouteFor({ host, dbType, ...pickSSH(body) }, req.user.id);
             if (!agentRoute) {
+                if (agentOnly({ host, dbType, ...pickSSH(body) })) {
+                    return res.status(400).json({ error: agentOfflineError(host).message, code: 'AGENT_OFFLINE' });
+                }
                 const hostCheck = await assertHostNotPrivate(dialTarget({ host, ...pickSSH(body) }));
                 if (!hostCheck.ok) return res.status(400).json({ error: hostCheck.reason, code: 'HOST_NOT_ALLOWED' });
             }
@@ -633,6 +637,11 @@ export default function registerConnectionRoutes(app) {
                 existing.agentAppId ||
                 (await agentRouteFor({ ...existing, host: host || existing.host, ...ssh }, existing.userId));
             if (!viaAgent && target !== dialTarget(existing)) {
+                if (agentOnly({ ...existing, host: host || existing.host, ...ssh })) {
+                    return res
+                        .status(400)
+                        .json({ error: agentOfflineError(host || existing.host).message, code: 'AGENT_OFFLINE' });
+                }
                 const hostCheck = await assertHostNotPrivate(target);
                 if (!hostCheck.ok) return res.status(400).json({ error: hostCheck.reason, code: 'HOST_NOT_ALLOWED' });
             }
@@ -776,10 +785,10 @@ export default function registerConnectionRoutes(app) {
     // for. The cloud deployment cannot reach them anyway, so there they stay
     // blocked as SSRF. PULSEDB_ALLOW_PRIVATE_NETWORKS=true|false overrides.
     // Cloud metadata endpoints (link-local 169.254/16, fd00:ec2::254,
-    // metadata.google.internal) are refused in every mode.
-    const ALLOW_PRIVATE_NETWORKS = process.env.PULSEDB_ALLOW_PRIVATE_NETWORKS
-        ? process.env.PULSEDB_ALLOW_PRIVATE_NETWORKS === 'true'
-        : process.env.VERCEL !== '1';
+    // metadata.google.internal) are refused in every mode. The address rules
+    // live in services/ssrfGuard.ts, shared with synthetic checks, the dial in
+    // core/connectionPools.ts and the agent routing.
+    const ALLOW_PRIVATE_NETWORKS = privateNetworksAllowed();
     const PRIVATE_BLOCKED_REASON =
         'This PulseDB server runs in the cloud and cannot reach private or local addresses ' +
         '(localhost, 192.168.x.x, computer names). To monitor databases on your own machine ' +
@@ -805,32 +814,12 @@ export default function registerConnectionRoutes(app) {
         return findAgentRoute({ dbType: fields?.dbType || fields?.type, host: fields?.host, userId }).catch(() => null);
     }
 
-    function isMetadataTarget(hostOrIp) {
-        const s = String(hostOrIp || '').toLowerCase();
-        return (
-            /^169\.254\./.test(s) ||
-            /(^|:)169\.254\.\d+\.\d+$/.test(s) ||
-            s === 'fd00:ec2::254' ||
-            s === 'metadata.google.internal' ||
-            s === 'metadata'
-        );
-    }
-
-    function isPrivateIp(ip) {
-        const s = String(ip || '').toLowerCase();
-        if (!s) return false;
-        if (s === '::1' || s.startsWith('fc') || s.startsWith('fd') || s.startsWith('fe80')) return true;
-        const m = s.match(/(\d+\.\d+\.\d+\.\d+)$/);
-        const v4 = m ? m[1] : /^\d+\.\d+\.\d+\.\d+$/.test(s) ? s : null;
-        if (v4) {
-            const o = v4.split('.').map(Number);
-            if (o[0] === 10 || o[0] === 127 || o[0] === 0) return true;
-            if (o[0] === 169 && o[1] === 254) return true;
-            if (o[0] === 172 && o[1] >= 16 && o[1] <= 31) return true;
-            if (o[0] === 192 && o[1] === 168) return true;
-            if (o[0] === 100 && o[1] >= 64 && o[1] <= 127) return true;
-        }
-        return false;
+    /**
+     * A connection the server must not dial itself: on the cloud deployment, a
+     * SQL Server on a private/local host works only through a PulseDB Agent.
+     */
+    function agentOnly(fields) {
+        return !fields?.sshEnabled && needsAgent({ dbType: fields?.dbType || fields?.type, host: fields?.host });
     }
 
     async function assertHostNotPrivate(host) {
@@ -839,46 +828,12 @@ export default function registerConnectionRoutes(app) {
             .trim()
             .split('\\')[0];
         if (!h) return { ok: false, reason: 'Host is required' };
-        if (isMetadataTarget(h)) return { ok: false, reason: METADATA_BLOCKED_REASON };
-        if (ALLOW_PRIVATE_NETWORKS) {
-            // Still refuse names that resolve to a metadata address.
-            try {
-                const dns = await import('dns/promises');
-                const records = await dns.lookup(h, { all: true });
-                if (records.some((r) => isMetadataTarget(r.address))) {
-                    return { ok: false, reason: METADATA_BLOCKED_REASON };
-                }
-            } catch {
-                // resolution failure: let the actual connection attempt surface the error
-            }
-            return { ok: true };
-        }
-        const literal = [
-            /^127\./,
-            /^10\./,
-            /^172\.(1[6-9]|2\d|3[01])\./,
-            /^192\.168\./,
-            /^0\./,
-            /^169\.254\./,
-            /^::1$/,
-            /^fc00:/i,
-            /^fe80:/i,
-            /^localhost$/i,
-            /\.local$/i,
-            /^metadata\.google\.internal$/i,
-        ];
-        if (literal.some((p) => p.test(h)) || isPrivateIp(h)) {
-            return { ok: false, reason: PRIVATE_BLOCKED_REASON };
-        }
-        try {
-            const dns = await import('dns/promises');
-            const records = await dns.lookup(h, { all: true });
-            if (records.some((r) => isPrivateIp(r.address) || isMetadataTarget(r.address))) {
-                return { ok: false, reason: PRIVATE_BLOCKED_REASON };
-            }
-        } catch {
-            // resolution failure: let the actual connection attempt surface the error
-        }
+        // The literal host and what it resolves to, with IPv6 spellings of
+        // private and metadata addresses (::ffff:a9fe:a9fe) judged by the
+        // address they reach.
+        const refusal = await hostRefusal(h, { allowPrivate: ALLOW_PRIVATE_NETWORKS });
+        if (refusal === 'metadata') return { ok: false, reason: METADATA_BLOCKED_REASON };
+        if (refusal === 'private') return { ok: false, reason: PRIVATE_BLOCKED_REASON };
         return { ok: true };
     }
 
@@ -908,6 +863,9 @@ export default function registerConnectionRoutes(app) {
                 } catch (e) {
                     return res.json({ success: false, error: e.message });
                 }
+            }
+            if (agentOnly({ host, dbType })) {
+                return res.json({ success: false, error: agentOfflineError(host).message, code: 'AGENT_OFFLINE' });
             }
             const ssrf = await assertHostNotPrivate(host);
             if (!ssrf.ok) {
@@ -1048,7 +1006,8 @@ export default function registerConnectionRoutes(app) {
             // Served by a PulseDB Agent (registered by it, or an ordinary connection to a
             // private host routed through it): the agent dials the database, so there is
             // no host to vet or tunnel to open here, just a round trip to the agent.
-            if (c.agentAppId || (await agentRouteFor(c, c.userId))) {
+            // With no agent online, openAdapter reports that instead of dialing.
+            if (c.agentAppId || agentOnly(c)) {
                 try {
                     const adapter = await openAdapter(c);
                     await adapter.connect();

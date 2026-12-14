@@ -11,6 +11,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { createHmac } from 'node:crypto';
 import express from 'express';
 
 import {
@@ -328,16 +329,25 @@ describe('observabilityIngestRoutes', () => {
     it('POST /api/v1/github/webhook persists a deploy marker', async () => {
         const p = mockPool();
         const { server, port } = await mkServer(p);
+        // The webhook fails closed without a secret, so sign the delivery.
+        const prevSecret = process.env.GITHUB_WEBHOOK_SECRET;
+        process.env.GITHUB_WEBHOOK_SECRET = 'gapclose-test-secret';
         try {
+            const body = JSON.stringify({
+                deployment: { environment: 'production', url: 'https://example.com' },
+                after: 'deadbeef',
+                sender: { login: 'octocat' },
+                repository: { full_name: 'org/repo' },
+            });
+            const sig = 'sha256=' + createHmac('sha256', 'gapclose-test-secret').update(body).digest('hex');
             const r = await fetch(`http://127.0.0.1:${port}/api/v1/github/webhook`, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'x-github-event': 'deployment' },
-                body: JSON.stringify({
-                    deployment: { environment: 'production', url: 'https://example.com' },
-                    after: 'deadbeef',
-                    sender: { login: 'octocat' },
-                    repository: { full_name: 'org/repo' },
-                }),
+                headers: {
+                    'Content-Type': 'application/json',
+                    'x-github-event': 'deployment',
+                    'x-hub-signature-256': sig,
+                },
+                body,
             });
             assert.equal(r.status, 202);
             assert.equal(p.calls.length, 1);
@@ -345,6 +355,8 @@ describe('observabilityIngestRoutes', () => {
             assert.equal(p.calls[0].params[0], 'github');
             assert.equal(p.calls[0].params[1], 'deployment');
         } finally {
+            if (prevSecret === undefined) delete process.env.GITHUB_WEBHOOK_SECRET;
+            else process.env.GITHUB_WEBHOOK_SECRET = prevSecret;
             server.close();
         }
     });
